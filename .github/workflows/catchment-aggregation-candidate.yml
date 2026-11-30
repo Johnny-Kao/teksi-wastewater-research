@@ -1,0 +1,52 @@
+name: Catchment aggregation candidate matrix
+on:
+  workflow_dispatch:
+  push:
+    branches: [research/catchment-aggregation-invariants]
+    paths:
+      - research/test_catchment_aggregation_candidate.py
+      - .github/workflows/catchment-aggregation-candidate.yml
+permissions:
+  contents: read
+jobs:
+  official-pum:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 384f1ae877fdfce2f93b7ac0040d7c2487b6bd51
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'psycopg[binary]==3.2.13'
+      - name: Start upstream PostGIS
+        working-directory: upstream
+        run: docker compose up -d db
+      - name: Initialize database
+        working-directory: upstream
+        run: |
+          set -e
+          sleep 12
+          for i in $(seq 1 60); do
+            if docker compose exec -T db psql -U postgres -d postgres -Atqc "SELECT 1" 2>/dev/null | grep -qx 1; then
+              if docker compose exec -T db createdb -U postgres tww; then break; fi
+            fi
+            sleep 3
+          done
+          docker compose exec -T db psql -U postgres -d tww -Atqc "SELECT current_database()"
+      - name: Install official PUM data model
+        working-directory: upstream
+        run: docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056 --demo-data Aletsch
+      - name: Validate direct area totals and planned coefficient
+        env:
+          TEKSI_DB_DSN: postgresql://postgres:postgres@127.0.0.1:5432/tww
+        run: python research/test_catchment_aggregation_candidate.py
+      - name: Diagnostics
+        if: failure()
+        working-directory: upstream
+        run: docker compose logs --tail=60 db
