@@ -1,0 +1,221 @@
+name: Catchment staging native preflight
+on:
+  push:
+    branches: [research/catchment-aggregation-invariants]
+    paths: [.github/workflows/catchment-staging-preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  datamodel-tests:
+    name: Run unit tests on datamodel
+    runs-on: ubuntu-26.04
+
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - modification_agxx: false
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: true
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: true
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: false
+          srid: 21781
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 0deb165433962f41f0aba67f9792746d89b94ff5
+          persist-credentials: false
+          fetch-depth: 3
+      with:
+        repository: Johnny-Kao/wastewater
+        ref: 0deb165433962f41f0aba67f9792746d89b94ff5
+        persist-credentials: false
+
+      - name: Initialize container
+        run: |
+          docker compose up --build -d
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL to be ready..."
+            sleep 2
+          done
+          # create the database
+          docker compose exec -T db createdb -h 127.0.0.1 -U postgres ${DB_NAME}
+          docker compose run pum \
+              -vvv -p ${PGSERVICE} -d datamodel install \
+              -p modification_agxx ${{ matrix.modification_agxx}} \
+              -p webgis ${{ matrix.webgis}} \
+              -p SRID ${{ matrix.srid }}
+
+      - name: Run tests
+        if: matrix.srid == 2056
+        run:  docker compose run --entrypoint pytest pum datamodel
+
+      - name: Regression negative control on original SQL
+        if: matrix.srid == 2056 && matrix.modification_agxx == false && matrix.webgis == false
+        run: |
+          git show df8e3043aa9b08baddc420d7d6e6f7073a76efad:datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql > datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql
+          docker compose exec -T db dropdb -h 127.0.0.1 -U postgres ${DB_NAME}
+          docker compose exec -T db createdb -h 127.0.0.1 -U postgres ${DB_NAME}
+          docker compose run --rm -T pum -p ${PGSERVICE} -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
+          set +e
+          docker compose run --rm -T --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -v > baseline.log 2>&1
+          code=$?
+          set -e
+          cat baseline.log
+          test "$code" = 1
+          grep -q '2 failed' baseline.log
+          grep -q 'AssertionError' baseline.log
+          ! grep -qE 'ERROR at setup|ERROR at teardown|psycopg.errors' baseline.log
+          echo "Both regression tests fail on baseline as expected"
+      - name: Docker logs
+        if: failure()
+        run: docker compose logs pum
+
+  static-tests:
+    name: Run static tests on datamodel
+    runs-on: ubuntu-26.04
+
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./datamodel/test/static_tests.sh
+
+  plugin-tests:
+    name: Run unit tests on plugin
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 0deb165433962f41f0aba67f9792746d89b94ff5
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Docker build
+        run: docker compose --profile qgis up --build -d
+
+      - name: Wait for DB
+        run: |
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Initialize database
+        run: |
+          docker compose exec db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec db sh -c "createdb -h 127.0.0.1 -U postgres ${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Run QGIS tests (except DSS)
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis/test_interlis.py \
+              /usr/src/plugin/tests/qgis/test_project_configuration.py \
+              /usr/src/plugin/tests/qgis/test_swmm_hydraulic_load.py \
+              -k 'not test_dss_dataset_import_export' \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: Reset database
+        run: |
+          docker compose exec db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec db sh -c "createdb -h 127.0.0.1 -U postgres ${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Run QGIS DSS test
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: docker logs
+        run: docker compose logs db
+
+  plugin-tests-no-qgis:
+    name: Run unit tests on cli
+    runs-on: ubuntu-24.04
+    env:
+      DB_NAME: tww
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 0deb165433962f41f0aba67f9792746d89b94ff5
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Start services
+        run: docker compose up db qgis -d
+
+      - name: Wait for DB
+        run: |
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Init DB
+        run: |
+          docker compose exec db sh -c "createdb -h 127.0.0.1 -U postgres ${DB_NAME}"
+          docker compose run pum -p pg_tww -d datamodel install -p SRID 2056
+
+      - name: Run pytest (no QGIS Python library)
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+
+      - name: Show logs
+        run: docker compose logs db
