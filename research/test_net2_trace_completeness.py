@@ -196,6 +196,7 @@ def official_model():
                 "2600000 1200020 100,2600010 1200020 100,"
                 "2600010 1200000 100,2600020 1200000 100)")
             # Same upstream view as ordinary reach editing; preserve distinct endpoints.
+            curve = t.execute("ST_ForceCurve(%s::geometry)", [curve])
             t.update("vw_tww_reach", {"progression3d_geometry": curve}, main)
             bypass = reach("net2_bypass",(2600000,1200000),(2600010,1200000),a,main)
             original = read_graph()
