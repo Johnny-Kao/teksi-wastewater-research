@@ -39,8 +39,14 @@ jobs:
       - name: Initialize database
         working-directory: upstream
         run: |
-          until docker compose exec -T db pg_isready -U postgres; do sleep 2; done
-          docker compose exec -T db createdb -U postgres tww
+          set -e
+          for i in $(seq 1 90); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d postgres; then
+              if docker compose exec -T db createdb -h 127.0.0.1 -U postgres tww; then break; fi
+            fi
+            sleep 3
+          done
+          docker compose exec -T db psql -h 127.0.0.1 -U postgres -d tww -Atqc 'SELECT current_database()'
           docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
       - name: Run production INTERLIS import/export and edit test
         working-directory: upstream
