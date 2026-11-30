@@ -1,0 +1,52 @@
+name: Reach length official INTERLIS roundtrip
+on:
+  workflow_dispatch:
+  push:
+    branches: [research/core-measurement-invariants]
+    paths:
+      - research/test_length_interlis_import.py
+      - .github/workflows/reach-length-interlis.yml
+permissions:
+  contents: read
+jobs:
+  qgis-import-export:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 384f1ae877fdfce2f93b7ac0040d7c2487b6bd51
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup env and research test
+        run: |
+          cp upstream/.env.example upstream/.env
+          cp research/test_length_interlis_import.py upstream/plugin/tests/qgis/test_length_interlis_import.py
+      - name: Download upstream Interlis libs
+        working-directory: upstream
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Docker build
+        working-directory: upstream
+        run: docker compose --profile qgis up --build -d
+      - name: Initialize database
+        working-directory: upstream
+        run: |
+          until docker compose exec -T db pg_isready -U postgres; do sleep 2; done
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run production INTERLIS import/export and edit test
+        working-directory: upstream
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run pytest /usr/src/plugin/tests/qgis/test_length_interlis_import.py -v -s -c /usr/src/plugin/pytest.ini"
+      - name: Diagnostics
+        if: failure()
+        working-directory: upstream
+        run: docker compose logs --tail=60 db
