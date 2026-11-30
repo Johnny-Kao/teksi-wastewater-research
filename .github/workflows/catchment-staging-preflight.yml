@@ -44,10 +44,6 @@ jobs:
           ref: 0deb165433962f41f0aba67f9792746d89b94ff5
           persist-credentials: false
           fetch-depth: 3
-      with:
-        repository: Johnny-Kao/wastewater
-        ref: 0deb165433962f41f0aba67f9792746d89b94ff5
-        persist-credentials: false
 
       - name: Initialize container
         run: |
@@ -95,6 +91,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        repository: Johnny-Kao/wastewater
+        ref: 0deb165433962f41f0aba67f9792746d89b94ff5
+        persist-credentials: false
     - run: ./datamodel/test/static_tests.sh
 
   plugin-tests:
