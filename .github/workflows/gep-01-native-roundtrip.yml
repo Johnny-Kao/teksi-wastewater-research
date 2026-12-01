@@ -39,11 +39,15 @@ jobs:
       - name: Initialize fresh database
         working-directory: upstream
         run: |
+          # The entrypoint's temporary initialization server listens on the
+          # Unix socket only. Wait for the final TCP server and a real query.
           for i in $(seq 1 60); do
-            if docker compose exec -T db pg_isready -U postgres; then break; fi
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then
+              break
+            fi
             sleep 2
           done
-          docker compose exec -T db pg_isready -U postgres
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'
           docker compose exec -T db dropdb -U postgres --if-exists tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
