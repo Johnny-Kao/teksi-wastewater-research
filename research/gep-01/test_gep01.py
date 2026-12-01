@@ -7,7 +7,7 @@ import collections
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from test_interlis import TestInterlis, TEST_DATASET_DSS, TEST_DATASET_ORGANISATIONS
+from .test_interlis import TestInterlis, TEST_DATASET_DSS, TEST_DATASET_ORGANISATIONS
 from teksi_wastewater.interlis import config
 from teksi_wastewater.interlis.interlis_importer_exporter import InterlisImporterExporter
 from teksi_wastewater.utils.database_utils import DatabaseUtils
