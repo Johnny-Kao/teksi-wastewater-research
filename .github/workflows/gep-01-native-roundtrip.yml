@@ -1,0 +1,57 @@
+name: GEP-01 native DSS roundtrip
+on:
+  push:
+    branches: [research/gep-01-log-card-roundtrip]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-roundtrip:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Install probe in upstream test suite
+        run: cp research/research/gep-01/test_gep01.py upstream/plugin/tests/qgis/test_gep01.py
+      - name: Setup env and libraries
+        working-directory: upstream
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Start upstream test services
+        working-directory: upstream
+        run: docker compose --profile qgis up --build -d
+      - name: Initialize fresh database
+        working-directory: upstream
+        run: |
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -U postgres; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db pg_isready -U postgres
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run native import and export probe
+        working-directory: upstream
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep01.py::TestGep01::test_log_card_roundtrip -s -v -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        working-directory: upstream
+        run: docker compose logs --tail=80 db
