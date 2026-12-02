@@ -1,0 +1,239 @@
+name: GEP-01 exact staging T3
+on:
+  push:
+    branches: [research/gep-01-staging-t3]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-roundtrip:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8
+          fetch-depth: 3
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Setup env and libraries
+        working-directory: upstream
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Start upstream test services
+        working-directory: upstream
+        run: docker compose --profile qgis up --build -d
+      - name: Initialize fresh database
+        working-directory: upstream
+        run: |
+          # The entrypoint's temporary initialization server listens on the
+          # Unix socket only. Wait for the final TCP server and a real query.
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then
+              break
+            fi
+            sleep 2
+          done
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Confirm staged test-only parent RED
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          git restore --source=HEAD^ -- plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -vv -c /usr/src/plugin/pytest.ini' 2>&1 | tee "${RUNNER_TEMP}/gep01-staging-red.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -eq 1
+          grep -F 'AssertionError:' "${RUNNER_TEMP}/gep01-staging-red.log"
+          grep -F 'ch080qwzSK000001' "${RUNNER_TEMP}/gep01-staging-red.log"
+          grep -F 'test_dss_dataset_import_export' "${RUNNER_TEMP}/gep01-staging-red.log"
+          git restore --source=HEAD -- plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py
+          git diff --exit-code
+      - name: Reset database for fixed source
+        working-directory: upstream
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Confirm staged DSS GREEN
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -vv -c /usr/src/plugin/pytest.ini'
+      - name: Reset database for upstream QGIS regression
+        working-directory: upstream
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run upstream QGIS regression except DSS
+        working-directory: upstream
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py /usr/src/plugin/tests/qgis/test_project_configuration.py /usr/src/plugin/tests/qgis/test_swmm_hydraulic_load.py -k 'not test_dss_dataset_import_export' -v -c /usr/src/plugin/pytest.ini"
+      - name: Database logs
+        if: always()
+        working-directory: upstream
+        run: docker compose logs --tail=80 db
+  datamodel:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {agxx: false, webgis: false, srid: 2056}
+          - {agxx: true, webgis: false, srid: 2056}
+          - {agxx: false, webgis: true, srid: 2056}
+          - {agxx: false, webgis: false, srid: 21781}
+    defaults:
+      run:
+        working-directory: upstream
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8
+          fetch-depth: 3
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Verify exact staging head
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          git diff --check HEAD~2 HEAD
+      - name: Initialize database
+        run: |
+          cp .env.example .env
+          docker compose up -d db
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p modification_agxx ${{ matrix.agxx }} -p webgis ${{ matrix.webgis }} -p SRID ${{ matrix.srid }}
+      - name: Run datamodel suite
+        if: matrix.srid == 2056
+        run: docker compose run --rm --entrypoint pytest pum datamodel
+  static:
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8
+          fetch-depth: 3
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Verify exact staging head
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          git diff --check HEAD~2 HEAD
+      - run: ./datamodel/test/static_tests.sh
+  cli:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: upstream
+    env:
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8
+          fetch-depth: 3
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Verify exact staging head
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          git diff --check HEAD~2 HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Initialize database
+        run: |
+          docker compose up db qgis -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run CLI regression
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}/upstream
+  style:
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8
+          fetch-depth: 3
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify submission diff and upstream hooks
+        run: |
+          test "$(git rev-parse HEAD)" = "6488b86c442edc317bcb0955a3eaf2695bd769c8"
+          test "$(git rev-parse HEAD~2)" = "2bbc151fedc2b6ec0578b0ab808b678d299b6eac"
+          test "$(git rev-list --count HEAD~2..HEAD)" -eq 2
+          git diff --check HEAD~2 HEAD
+          git diff --name-only HEAD~2 HEAD
+          pip install pre-commit
+          pre-commit run --show-diff-on-failure --files plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py plugin/tests/qgis/test_interlis.py
+          git diff --exit-code
