@@ -3,7 +3,6 @@
 No production source is changed. Restore fixture links in the database only
 to isolate the export leg from the import omission.
 """
-import collections
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -41,18 +40,11 @@ class TestGep01(TestInterlis):
     def test_log_card_roundtrip(self):
         input_file = self._get_data_filename(TEST_DATASET_DSS)
         records = cards(input_file)
-        # Discover the actual role from the official fixture, not a guessed
-        # column name. Exclude the independently mapped main-structure role.
-        roles = collections.Counter(
-            local(child.tag)
-            for obj in records.values()
-            for child in obj
-            if child.attrib.get("REF") in records
-            and local(child.tag).lower() != "hauptbauwerkref"
-        )
-        self.assertEqual(len(roles), 1, f"Ambiguous self-reference roles: {roles}")
-        role = next(iter(roles))
+        role = "Naechstes_SBWRef"
         expected = relation_map(records, role)
+        main = relation_map(records, "HauptbauwerkRef")
+        self.assertTrue(any(ref is None for ref in expected.values()))
+        self.assertTrue(any(ref is not None for ref in main.values()))
         linked = {tid: ref for tid, ref in expected.items() if ref is not None}
         self.assertTrue(any(tid != ref for tid, ref in linked.items()), linked)
         print("XTF role:", role, "links:", linked, flush=True)
@@ -71,9 +63,12 @@ class TestGep01(TestInterlis):
                 import_mismatches = {tid: (ref, actual[tid])
                                      for tid, ref in expected.items() if actual[tid] != ref}
                 print("IMPORT mismatches (expected, actual):", import_mismatches, flush=True)
+                cur.execute("SELECT obj_id, fk_main_structure FROM tww_od.log_card")
+                actual_main = {str(tid): str(ref) if ref is not None else None for tid, ref in cur.fetchall()}
+                self.assertEqual({tid: actual_main[tid] for tid in main}, main)
                 # Restore source links only in this isolated test database
                 # so that export has the correct input even on broken import.
-                for tid, ref in expected.items():
+                for tid, (ref, _) in import_mismatches.items():
                     cur.execute(
                         "UPDATE tww_od.log_card SET fk_next_special_building=%s WHERE obj_id=%s",
                         (ref, tid),
@@ -96,6 +91,8 @@ class TestGep01(TestInterlis):
         export_mismatches = {tid: (ref, actual_export[tid])
                              for tid, ref in expected.items() if actual_export[tid] != ref}
         print("EXPORT mismatches (expected, actual):", export_mismatches, flush=True)
+        self.assertEqual({tid: relation_map(exported, "HauptbauwerkRef")[tid] for tid in main}, main)
+        print(f"GEP01 DIFFERENTIAL import={len(import_mismatches)} export={len(export_mismatches)}", flush=True)
         self.assertEqual(
             (import_mismatches, export_mismatches), ({}, {}),
             "DSS log-card relationship must survive both import and export",

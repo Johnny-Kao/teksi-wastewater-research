@@ -8,11 +8,15 @@ permissions:
 jobs:
   native-roundtrip:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
     env:
       PGSERVICE: pg_tww
       DB_NAME: tww
-      QGIS_TEST_VERSION: stable-noble
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
       COMPOSE_PROFILES: qgis
     steps:
       - uses: actions/checkout@v4
@@ -91,11 +95,172 @@ jobs:
           p.write_text(source.replace(marker, "\n" + method + marker))
           PY
           docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -k test_gep01_missing_downstream_link_consequence -s -v
-      - name: Run native import and export probe
+      - name: Confirm original source RED (exact expected mismatches)
         working-directory: upstream
         run: |
-          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep01.py::TestGep01::test_log_card_roundtrip -s -v -c /usr/src/plugin/pytest.ini'
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep01.py::TestGep01::test_log_card_roundtrip -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee "${RUNNER_TEMP}/gep01-red.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -eq 1
+          grep -F 'GEP01 DIFFERENTIAL import=4 export=4' "${RUNNER_TEMP}/gep01-red.log"
+      - name: Apply minimal mapper fix
+        working-directory: upstream
+        run: |
+          git apply --check ../research/research/gep-01/fix.patch
+          git apply ../research/research/gep-01/fix.patch
+          git diff --check
+      - name: Reset database for fixed source
+        working-directory: upstream
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Confirm fixed source GREEN
+        working-directory: upstream
+        run: |
+          set -o pipefail
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep01.py::TestGep01::test_log_card_roundtrip -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee "${RUNNER_TEMP}/gep01-green.log"
+          grep -F 'GEP01 DIFFERENTIAL import=0 export=0' "${RUNNER_TEMP}/gep01-green.log"
+      - name: Reset database for upstream QGIS regression
+        working-directory: upstream
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run upstream QGIS regression except DSS
+        working-directory: upstream
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py /usr/src/plugin/tests/qgis/test_project_configuration.py /usr/src/plugin/tests/qgis/test_swmm_hydraulic_load.py -k 'not test_dss_dataset_import_export' -v -c /usr/src/plugin/pytest.ini"
+      - name: Reset database for upstream DSS regression
+        working-directory: upstream
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run upstream DSS regression
+        working-directory: upstream
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini'
       - name: Database logs
         if: always()
         working-directory: upstream
         run: docker compose logs --tail=80 db
+  datamodel:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {agxx: false, webgis: false, srid: 2056}
+          - {agxx: true, webgis: false, srid: 2056}
+          - {agxx: false, webgis: true, srid: 2056}
+          - {agxx: false, webgis: false, srid: 21781}
+    defaults:
+      run:
+        working-directory: upstream
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Apply candidate
+        run: |
+          git apply --check ../research/research/gep-01/fix.patch
+          git apply ../research/research/gep-01/fix.patch
+          git diff --check
+      - name: Initialize database
+        run: |
+          cp .env.example .env
+          docker compose up -d db
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p modification_agxx ${{ matrix.agxx }} -p webgis ${{ matrix.webgis }} -p SRID ${{ matrix.srid }}
+      - name: Run datamodel suite
+        if: matrix.srid == 2056
+        run: docker compose run --rm --entrypoint pytest pum datamodel
+  static:
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Apply candidate
+        run: |
+          git apply --check ../research/research/gep-01/fix.patch
+          git apply ../research/research/gep-01/fix.patch
+          git diff --check
+      - run: ./datamodel/test/static_tests.sh
+  cli:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: upstream
+    env:
+      DB_NAME: tww
+      PGSERVICE: pg_tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Apply candidate
+        run: |
+          git apply --check ../research/research/gep-01/fix.patch
+          git apply ../research/research/gep-01/fix.patch
+          git diff --check
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Initialize database
+        run: |
+          docker compose up db qgis -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run CLI regression
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}/upstream
