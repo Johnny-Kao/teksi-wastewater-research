@@ -1,0 +1,128 @@
+name: SL4 staging exact-head export and style
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/staging-sl4-export.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  style:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 7dcdc11544ebf37bffc5da14ce78d83729baa3a9
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Exact change audit and project hooks
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git diff --check 2bbc151fedc2b6ec0578b0ab808b678d299b6eac HEAD
+          git diff --stat 2bbc151fedc2b6ec0578b0ab808b678d299b6eac HEAD
+          test "$(git rev-list --count 2bbc151fedc2b6ec0578b0ab808b678d299b6eac..HEAD)" = 2
+          python -m pip install pre-commit
+          set +e
+          pre-commit run --files datamodel/app/view/swmm_views/10_vw_swmm_subareas.sql datamodel/test/test_swmm_subareas_state.py --show-diff-on-failure
+          code=$?
+          git diff
+          exit "$code"
+  export:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 7dcdc11544ebf37bffc5da14ce78d83729baa3a9
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install exact staging head with Aletsch
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git show 2bbc151fedc2b6ec0578b0ab808b678d299b6eac:datamodel/app/view/swmm_views/10_vw_swmm_subareas.sql > sl4-baseline.sql
+          mkdir -p sl4-evidence
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres && docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww; then break; fi
+            sleep 2
+          done
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d tww -c 'SELECT 1'
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056 --demo-data Aletsch
+      - name: Current and planned full native exports
+        run: |
+          docker compose run --rm -T --entrypoint python pum - <<'PY'
+          import importlib.util
+          import json
+          from collections import Counter
+          from pathlib import Path
+          import psycopg
+          root=Path('/pum')
+          out=root/'sl4-evidence'
+          module=root/'plugin/teksi_wastewater/processing_provider/TwwSwmm.py'
+          spec=importlib.util.spec_from_file_location('native_swmm',module)
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          conn=psycopg.connect('service=pg_tww')
+          def records(text):
+              return [line.split()[0] for line in text.splitlines() if line.strip() and not line.lstrip().startswith((';','['))]
+          def sections(text):
+              result={}
+              section=None
+              for line in text.splitlines():
+                  if line.startswith('['):
+                      section=line.strip().upper()
+                      result.setdefault(section,[])
+                  elif section and line.strip() and not line.lstrip().startswith(';'):
+                      result[section].append(line.split()[0])
+              return result
+          with conn.cursor() as cur:
+              cur.execute("SELECT DISTINCT obj_id FROM tww_app.swmm_vw_subcatchments WHERE obj_id IS NOT NULL ORDER BY obj_id")
+              ids=[r[0] for r in cur.fetchall()]
+          assert ids
+          def measure(label):
+              result={}
+              for state in ('current','planned'):
+                  for name,hierarchy,selection in [('all',None,[]),('selected',None,ids[:1]),('primary','primary',[]),('secondary','secondary',[])]:
+                      tag=f'{label}-{state}-{name}'
+                      target=out/(tag+'.inp')
+                      sw=mod.TwwSwmm(tag,None,state,str(target),str(root/'plugin/teksi_wastewater/swmm_templates/default_teksi_swmm_parameters.inp'),str(out/(tag+'.rpt')),str(out/(tag+'.out')),None)
+                      sw.con=conn
+                      sw.write_input(hierarchy,selection,[])
+                      data=sections(target.read_text())
+                      cats=data.get('[SUBCATCHMENTS]',[])
+                      sub=data.get('[SUBAREAS]',[])
+                      result[f'{state}-{name}']={'subcatchments':cats,'subareas':sub,'same_names':Counter(cats)==Counter(sub)}
+              return result
+          green=measure('staging')
+          with conn.cursor() as cur:
+              cur.execute((root/'sl4-baseline.sql').read_text())
+          red=measure('baseline')
+          conn.rollback()
+          assert len(green['current-all']['subcatchments'])==6
+          assert len(green['planned-all']['subcatchments'])==8
+          assert all(not v['subareas'] for v in red.values())
+          for key in green:
+              assert green[key]['subcatchments']==red[key]['subcatchments'], key
+          result={'staging':green,'baseline':red}
+          (out/'export.json').write_text(json.dumps(result,indent=2))
+          print('EXPORT_RESULTS',json.dumps(result),flush=True)
+          assert all(v['same_names'] for v in green.values()), 'selection/hierarchy parity needs investigation'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sl4-staging-export
+          path: sl4-evidence/
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
