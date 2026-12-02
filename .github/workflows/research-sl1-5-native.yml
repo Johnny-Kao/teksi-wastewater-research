@@ -1,0 +1,70 @@
+name: Research SWMM SL1-SL5 native batch
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths:
+      - .github/workflows/research-sl1-5-native.yml
+      - research/sl1-5/**
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: research-sl1-5-native
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      DEMO_DATA: Aletsch
+      RUN_TESTS: "True"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          path: upstream
+          persist-credentials: false
+      - name: Pin and prepare
+        run: |
+          git -C upstream rev-parse HEAD
+          git rev-parse HEAD
+          cp research/sl1-5/native_swmm.py upstream/datamodel/test/sl_native_research.py
+      - name: Official PUM and PostGIS
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -U postgres; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db pg_isready -U postgres
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -vvv -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
+          docker compose images
+      - name: Native upstream suite
+        working-directory: upstream
+        run: docker compose run --rm -T --entrypoint pytest pum datamodel
+        continue-on-error: true
+      - name: Native differential research batch
+        working-directory: upstream
+        run: docker compose run --rm -T --entrypoint python pum /pum/datamodel/test/sl_native_research.py
+      - name: Preserve raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sl-native-evidence
+          path: upstream/sl-evidence/
+          if-no-files-found: warn
+      - name: Compose logs and cleanup
+        if: always()
+        working-directory: upstream
+        run: |
+          docker compose logs --tail 150
+          docker compose down -v
