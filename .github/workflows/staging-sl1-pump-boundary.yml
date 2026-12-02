@@ -1,0 +1,99 @@
+name: SL1 boundary solver validation
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/staging-sl1-pump-boundary.yml]
+permissions:
+  contents: read
+jobs:
+  boundary:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Reproduce planned pump threshold boundary using actual EPA SWMM
+        run: |
+          set -euo pipefail
+          python -m pip install swmm-toolkit==0.17.0
+          mkdir -p sl1-boundary
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from swmm.toolkit import solver
+          out=Path('sl1-boundary')
+          # Thresholds from the exact staging Aletsch export; other model
+          # parameters are deliberately controlled, not a full Aletsch simulation.
+          cases={
+              'planned-original': (1909.5,1911),
+              'planned-fixed': (-1,0.5),
+              'current-original': (3044,3040),
+              'current-fixed': (5,1),
+              'below-invert-order-original': (409,408),
+              'below-invert-order-fixed': (-1,-2),
+              'clamp-both-zero': (0,0),
+          }
+          results={}
+          for label,(start,stop) in cases.items():
+              text=f"""[TITLE]
+          SL1 threshold boundary
+          [OPTIONS]
+          FLOW_UNITS LPS
+          INFILTRATION HORTON
+          FLOW_ROUTING DYNWAVE
+          LINK_OFFSETS DEPTH
+          START_DATE 01/01/2020
+          START_TIME 00:00:00
+          REPORT_START_DATE 01/01/2020
+          REPORT_START_TIME 00:00:00
+          END_DATE 01/01/2020
+          END_TIME 00:15:00
+          REPORT_STEP 00:00:10
+          WET_STEP 00:00:10
+          DRY_STEP 00:00:10
+          ROUTING_STEP 00:00:01
+          [REPORT]
+          INPUT NO
+          CONTROLS NO
+          NODES ALL
+          LINKS ALL
+          [STORAGE]
+          A 410 10 0 FUNCTIONAL 0 0 1 0 0
+          [OUTFALLS]
+          B 409 FREE NO
+          [PUMPS]
+          P A B C ON {start} {stop}
+          [CURVES]
+          C PUMP2 0 0
+          C 0.1 5
+          C 10 5
+          [DWF]
+          A FLOW 2
+          """
+              inp=out/(label+'.inp')
+              rpt=out/(label+'.rpt')
+              binary=out/(label+'.out')
+              inp.write_text(text)
+              try:
+                  solver.swmm_run(str(inp),str(rpt),str(binary))
+                  status='SOLVED'
+              except Exception as exc:
+                  status='ENGINE_REJECTED'
+              report=rpt.read_text(errors='replace') if rpt.exists() else ''
+              errors=[line.strip() for line in report.splitlines() if 'ERROR' in line]
+              results[label]={'start':start,'stop':stop,'status':status,'errors':errors}
+          print('SL1_BOUNDARY_RESULTS',json.dumps(results),flush=True)
+          (out/'boundary.json').write_text(json.dumps(results,indent=2))
+          assert results['planned-original']['status']=='ENGINE_REJECTED'
+          assert results['planned-fixed']['status']=='ENGINE_REJECTED'
+          assert results['current-original']['status']=='SOLVED'
+          assert results['current-fixed']['status']=='SOLVED'
+          assert results['below-invert-order-original']['status']=='SOLVED'
+          assert results['below-invert-order-fixed']['status']=='ENGINE_REJECTED'
+          assert results['clamp-both-zero']['status']=='SOLVED'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sl1-boundary-evidence
+          path: sl1-boundary/
