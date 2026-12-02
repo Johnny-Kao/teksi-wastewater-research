@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: Johnny-Kao/teksi-wastewater-research
-          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          repository: Johnny-Kao/wastewater
+          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7
