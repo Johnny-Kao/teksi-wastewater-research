@@ -224,7 +224,6 @@ jobs:
         working-directory: upstream
     env:
       DB_NAME: tww
-      PGSERVICE: pg_tww
     steps:
       - uses: actions/checkout@v4
         with:
