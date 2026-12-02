@@ -13,8 +13,8 @@ SELECT
 	of.fk_overflow_to as ToNode, -- outlet is the waternode at the top of next reach
 	concat('pump_curve@',pu.obj_id)::varchar as PumpCurve,
 	'ON'::varchar as Status,
-	pu.start_level as StartupDepth,
-	pu.stop_level as ShutoffDepth,
+	(pu.start_level - coalesce(wn.bottom_level,0))::numeric(7,3) as StartupDepth,
+	(pu.stop_level - coalesce(wn.bottom_level,0))::numeric(7,3) as ShutoffDepth,
 	concat_ws(';',
 		of.identifier,
 		CASE
