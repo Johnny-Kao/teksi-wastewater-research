@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
           persist-credentials: false
 
       - name: Initialize container
@@ -75,7 +75,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         repository: Johnny-Kao/wastewater
-        ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+        ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
         persist-credentials: false
     - run: ./datamodel/test/static_tests.sh
 
@@ -97,7 +97,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
           persist-credentials: false
           submodules: recursive
 
@@ -159,7 +159,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
           persist-credentials: false
           submodules: recursive
 
@@ -212,13 +212,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
           fetch-depth: 0
           persist-credentials: false
       - name: Install exact staging head with Aletsch
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "ea13df9a15b28b1c0d6e9c565865203fc22a6d8c"
+          test "$(git rev-parse HEAD)" = "3785faeafc5a98251642086efa5a69ce4fc48d1e"
           git show 2bbc151fedc2b6ec0578b0ab808b678d299b6eac:datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql > sl1-baseline.sql
           mkdir -p sl1-evidence
           docker compose up --build -d
@@ -259,20 +259,30 @@ jobs:
                   elif section and line.strip() and not line.lstrip().startswith(';'):
                       result[section].append(line.split('\t'))
               return result
+          warnings={}
+          class Feedback:
+              def __init__(self): self.warnings=[]
+              def pushInfo(self, message): pass
+              def pushWarning(self, message): self.warnings.append(message)
+              def reportError(self, message): print(message)
+              def setProgress(self, progress): pass
           def export(label):
               result={}
               for state in ('current','planned'):
                   tag=label+'-'+state
                   target=out/(tag+'.inp')
-                  sw=mod.TwwSwmm(tag,None,state,str(target),str(root/'plugin/teksi_wastewater/swmm_templates/default_teksi_swmm_parameters.inp'),str(out/(tag+'.rpt')),str(out/(tag+'.out')),None)
+                  feedback=Feedback()
+                  sw=mod.TwwSwmm(tag,None,state,str(target),str(root/'plugin/teksi_wastewater/swmm_templates/default_teksi_swmm_parameters.inp'),str(out/(tag+'.rpt')),str(out/(tag+'.out')),feedback)
                   sw.con=conn
                   sw.write_input(None,[],[])
+                  warnings[tag]=[w for w in feedback.warnings if w.startswith('Pump ')]
                   data=sections(target.read_text())
                   result[state]={v[0]:v for v in data.get('[PUMPS]',[])}
               return result
           green=export('fixed')
           fixed={r[0]:r[1:] for r in query("SELECT p.name,p.startupdepth,p.shutoffdepth,coalesce(n.bottom_level,0) FROM tww_app.swmm_vw_pumps p JOIN tww_od.wastewater_node n ON n.obj_id=p.fromnode")}
-          query((root/'sl1-baseline.sql').read_text())
+          baseline_sql=(root/'sl1-baseline.sql').read_text().replace('wn.obj_id as obj_id\nFROM', 'wn.obj_id as obj_id, NULL::text as message\nFROM')
+          query(baseline_sql)
           red=export('baseline')
           old={r[0]:r[1:] for r in query("SELECT name,startupdepth,shutoffdepth FROM tww_app.swmm_vw_pumps")}
           conn.rollback()
@@ -293,7 +303,12 @@ jobs:
                       return tuple(Decimal(x) if x else None for x in row[5:7])
                   assert values(v)==fixed[name][:2], (name,v)
                   assert values(before)==old[name], (name,before)
-          result={'fixed_view':fixed,'baseline_view':old,'fixed_export':green,'baseline_export':red,'changed_pumps':changed}
+          assert not warnings['fixed-current'], warnings
+          assert len(warnings['fixed-planned'])==1, warnings
+          assert 'below the inlet invert' in warnings['fixed-planned'][0], warnings
+          assert 'ch080qwzFA001204' in warnings['fixed-planned'][0], warnings
+          assert not warnings['baseline-current'] and not warnings['baseline-planned'], warnings
+          result={'warnings':warnings,'fixed_view':fixed,'baseline_view':old,'fixed_export':green,'baseline_export':red,'changed_pumps':changed}
           print('SL1_NATIVE_EXPORT',json.dumps(result,default=str),flush=True)
           (out/'export.json').write_text(json.dumps(result,default=str,indent=2))
           conn.close()
