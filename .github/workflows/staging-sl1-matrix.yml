@@ -1,0 +1,374 @@
+name: SL1 staging exact-head native matrix
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/staging-sl1-matrix.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  datamodel-tests:
+    name: Run unit tests on datamodel
+    runs-on: ubuntu-26.04
+
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - modification_agxx: false
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: true
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: true
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: false
+          srid: 21781
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          persist-credentials: false
+
+      - name: Initialize container
+        run: |
+          docker compose up --build -d
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL to be ready..."
+            sleep 2
+          done
+          # create the database
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres ${DB_NAME}
+          docker compose run pum \
+              -vvv -p ${PGSERVICE} -d datamodel install \
+              -p modification_agxx ${{ matrix.modification_agxx}} \
+              -p webgis ${{ matrix.webgis}} \
+              -p SRID ${{ matrix.srid }}
+
+      - name: Run tests
+        if: matrix.srid == 2056
+        run:  docker compose run --entrypoint pytest pum datamodel
+
+      - name: Docker logs
+        if: failure()
+        run: docker compose logs pum
+
+  static-tests:
+    name: Run static tests on datamodel
+    runs-on: ubuntu-26.04
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: Johnny-Kao/wastewater
+        ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+        persist-credentials: false
+    - run: ./datamodel/test/static_tests.sh
+
+  plugin-tests:
+    name: Run unit tests on plugin
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Docker build
+        run: docker compose --profile qgis up --build -d
+
+      - name: Wait for DB
+        run: |
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Initialize database
+        run: |
+          docker compose exec -T -e PGPASSWORD=postgres db dropdb -h 127.0.0.1 -U postgres --if-exists "${DB_NAME}"
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres "${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Run QGIS tests (except DSS)
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis/test_interlis.py \
+              /usr/src/plugin/tests/qgis/test_project_configuration.py \
+              /usr/src/plugin/tests/qgis/test_swmm_hydraulic_load.py \
+              -k 'not test_dss_dataset_import_export' \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: Reset database
+        run: |
+          docker compose exec -T -e PGPASSWORD=postgres db dropdb -h 127.0.0.1 -U postgres --if-exists "${DB_NAME}"
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres "${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Run QGIS DSS test
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: docker logs
+        run: docker compose logs db
+
+  plugin-tests-no-qgis:
+    name: Run unit tests on cli
+    runs-on: ubuntu-24.04
+    env:
+      DB_NAME: tww
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Start services
+        run: docker compose up db qgis -d
+
+      - name: Wait for DB
+        run: |
+          until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Init DB
+        run: |
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres "${DB_NAME}"
+          docker compose run pum -p pg_tww -d datamodel install -p SRID 2056
+
+      - name: Run pytest (no QGIS Python library)
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+
+      - name: Show logs
+        run: docker compose logs db
+
+  export:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install exact staging head with Aletsch
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ea13df9a15b28b1c0d6e9c565865203fc22a6d8c"
+          git show 2bbc151fedc2b6ec0578b0ab808b678d299b6eac:datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql > sl1-baseline.sql
+          mkdir -p sl1-evidence
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres && docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww; then break; fi
+            sleep 2
+          done
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d tww -c 'SELECT 1'
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056 --demo-data Aletsch
+      - name: Actual native exporter and isolated solver
+        run: |
+          docker compose run --rm -T --entrypoint python pum - <<'PY'
+          import importlib.util
+          import json
+          import subprocess
+          import sys
+          from decimal import Decimal
+          from pathlib import Path
+          import psycopg
+          root=Path('/pum')
+          out=root/'sl1-evidence'
+          module=root/'plugin/teksi_wastewater/processing_provider/TwwSwmm.py'
+          spec=importlib.util.spec_from_file_location('native_swmm',module)
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          conn=psycopg.connect('service=pg_tww')
+          def query(sql):
+              with conn.cursor() as cur:
+                  cur.execute(sql)
+                  return cur.fetchall() if cur.description else []
+          def sections(text):
+              result={}
+              section=None
+              for line in text.splitlines():
+                  if line.startswith('['):
+                      section=line.strip().upper()
+                      result.setdefault(section,[])
+                  elif section and line.strip() and not line.lstrip().startswith(';'):
+                      result[section].append(line.split('\t'))
+              return result
+          def export(label):
+              result={}
+              for state in ('current','planned'):
+                  tag=label+'-'+state
+                  target=out/(tag+'.inp')
+                  sw=mod.TwwSwmm(tag,None,state,str(target),str(root/'plugin/teksi_wastewater/swmm_templates/default_teksi_swmm_parameters.inp'),str(out/(tag+'.rpt')),str(out/(tag+'.out')),None)
+                  sw.con=conn
+                  sw.write_input(None,[],[])
+                  data=sections(target.read_text())
+                  result[state]={v[0]:v for v in data.get('[PUMPS]',[])}
+              return result
+          green=export('fixed')
+          fixed={r[0]:r[1:] for r in query("SELECT p.name,p.startupdepth,p.shutoffdepth,coalesce(n.bottom_level,0) FROM tww_app.swmm_vw_pumps p JOIN tww_od.wastewater_node n ON n.obj_id=p.fromnode")}
+          query((root/'sl1-baseline.sql').read_text())
+          red=export('baseline')
+          old={r[0]:r[1:] for r in query("SELECT name,startupdepth,shutoffdepth FROM tww_app.swmm_vw_pumps")}
+          conn.rollback()
+          assert fixed.keys()==old.keys()
+          assert len(fixed)==3, fixed
+          changed=0
+          for name,(start,stop,z) in fixed.items():
+              a,b=old[name]
+              assert (start,stop)==(a-z if a is not None else None,b-z if b is not None else None)
+              changed+=(start,stop)!=(a,b)
+          assert changed==2, changed
+          for state in green:
+              assert green[state].keys()==red[state].keys()
+              for name,v in green[state].items():
+                  before=red[state][name]
+                  assert v[:5]==before[:5] and v[7:]==before[7:], (name,v,before)
+                  def values(row):
+                      return tuple(Decimal(x) if x else None for x in row[5:7])
+                  assert values(v)==fixed[name][:2], (name,v)
+                  assert values(before)==old[name], (name,before)
+          result={'fixed_view':fixed,'baseline_view':old,'fixed_export':green,'baseline_export':red,'changed_pumps':changed}
+          print('SL1_NATIVE_EXPORT',json.dumps(result,default=str),flush=True)
+          (out/'export.json').write_text(json.dumps(result,default=str,indent=2))
+          conn.close()
+          # Controlled SWMM solver replay uses the actual source-derived test-case thresholds
+          # verified in the upstream-style unit test, not a claim of complete network validation.
+          subprocess.run([sys.executable,'-m','pip','install','--target','/tmp/sl1-swmm-toolkit','swmm-toolkit==0.17.0'],check=True)
+          sys.path.insert(0,'/tmp/sl1-swmm-toolkit')
+          from swmm.toolkit import solver,output
+          from swmm.toolkit.shared_enum import Time,NodeAttribute,LinkAttribute
+          results={}
+          for label,start,stop in [('baseline',412.5,411),('fixed',2.5,1)]:
+              text=f"""[TITLE]
+          SL1 pump depth differential
+          [OPTIONS]
+          FLOW_UNITS LPS
+          INFILTRATION HORTON
+          FLOW_ROUTING DYNWAVE
+          LINK_OFFSETS DEPTH
+          START_DATE 01/01/2020
+          START_TIME 00:00:00
+          REPORT_START_DATE 01/01/2020
+          REPORT_START_TIME 00:00:00
+          END_DATE 01/01/2020
+          END_TIME 02:00:00
+          REPORT_STEP 00:00:10
+          WET_STEP 00:00:10
+          DRY_STEP 00:00:10
+          ROUTING_STEP 00:00:01
+          [REPORT]
+          INPUT NO
+          CONTROLS NO
+          SUBCATCHMENTS ALL
+          NODES ALL
+          LINKS ALL
+          [STORAGE]
+          A 410 4 0 FUNCTIONAL 0 0 1 0 0
+          [OUTFALLS]
+          B 409 FREE NO
+          [PUMPS]
+          P A B C ON {start} {stop}
+          [CURVES]
+          C PUMP2 0 0
+          C 0.1 5
+          C 4 5
+          [DWF]
+          A FLOW 2
+          """
+              inp=out/(label+'-controlled.inp')
+              rpt=out/(label+'-controlled.rpt')
+              binary=out/(label+'-controlled.out')
+              inp.write_text(text)
+              solver.swmm_run(str(inp),str(rpt),str(binary))
+              handle=output.init()
+              try:
+                  output.open(handle,str(binary))
+                  n=output.get_times(handle,Time.NUM_PERIODS)
+                  step=output.get_times(handle,Time.REPORT_STEP)
+                  flow=output.get_link_series(handle,0,LinkAttribute.FLOW_RATE,0,n-1)
+                  flood=output.get_node_series(handle,0,NodeAttribute.FLOODING_LOSSES,0,n-1)
+                  depth=output.get_node_series(handle,0,NodeAttribute.INVERT_DEPTH,0,n-1)
+                  results[label]={'peak_flow_lps':max(flow),'sampled_pumped_m3':sum(flow)*step/1000,'sampled_flood_m3':sum(flood)*step/1000,'max_depth_m':max(depth)}
+              finally:
+                  output.close(handle)
+          print('SL1_CONTROLLED_SOLVER',json.dumps(results),flush=True)
+          (out/'controlled-solver.json').write_text(json.dumps(results,indent=2))
+          assert results['baseline']['peak_flow_lps']==0
+          assert results['fixed']['peak_flow_lps']>0
+          assert results['baseline']['sampled_flood_m3']>0
+          assert results['fixed']['sampled_flood_m3']==0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sl1-staging-export-and-solver
+          path: sl1-evidence/
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
