@@ -52,7 +52,7 @@ def pump():
     def get(pid):
         return one("SELECT * FROM tww_app.swmm_vw_pumps WHERE name=%s",(pid,))
     before=get(pid); null_before=get(control)
-    view_patch("16_vw_swmm_pumps.sql",[("pu.start_level as StartupDepth","(pu.start_level - coalesce(wn.bottom_level,0)) as StartupDepth"),("pu.stop_level as ShutoffDepth","(pu.stop_level - coalesce(wn.bottom_level,0)) as ShutoffDepth")])
+    view_patch("16_vw_swmm_pumps.sql",[("pu.start_level as StartupDepth","(pu.start_level - coalesce(wn.bottom_level,0))::numeric(7,3) as StartupDepth"),("pu.stop_level as ShutoffDepth","(pu.stop_level - coalesce(wn.bottom_level,0))::numeric(7,3) as ShutoffDepth")])
     after=get(pid); null_after=get(control)
     expected=lambda v: near(v["startupdepth"],2.5) and near(v["shutoffdepth"],1)
     return dict(baseline=before,candidate=after,expected=[2.5,1],red=not expected(before),green=expected(after),controls=null_before==null_after and all(before[k]==after[k] for k in before if k not in ("startupdepth","shutoffdepth")))
@@ -140,3 +140,131 @@ for name,func in [("SL1",pump),("SL2",dwf),("SL3",xsection),("SL4",subareas),("S
     print(name,json.dumps(value,default=str),flush=True)
 (OUT/"native-results.json").write_text(json.dumps(result,default=str,indent=2))
 conn.close()
+
+# Engine isolation: use measured native view values in minimal SWMM models.
+# These are L2 hydraulic tests, not a claim that full exported Aletsch .inp runs.
+import subprocess
+import sys
+from importlib.metadata import version
+engine = {}
+try:
+    subprocess.run([sys.executable,"-m","pip","install","--target","/tmp/sl-swmm-toolkit","swmm-toolkit"],check=True)
+    sys.path.insert(0,"/tmp/sl-swmm-toolkit")
+    from swmm.toolkit import solver, output
+    from swmm.toolkit.shared_enum import Time, NodeAttribute, LinkAttribute, SubcatchAttribute
+    from importlib.metadata import distributions
+    engine["package_versions"]={d.metadata["Name"]:d.version for d in distributions(path=["/tmp/sl-swmm-toolkit"])}
+    options = """[TITLE]
+SL native export differential
+[OPTIONS]
+FLOW_UNITS LPS
+INFILTRATION HORTON
+FLOW_ROUTING DYNWAVE
+LINK_OFFSETS DEPTH
+START_DATE 01/01/2020
+START_TIME 00:00:00
+REPORT_START_DATE 01/01/2020
+REPORT_START_TIME 00:00:00
+END_DATE 01/01/2020
+END_TIME 02:00:00
+REPORT_STEP 00:00:10
+WET_STEP 00:00:10
+DRY_STEP 00:00:10
+ROUTING_STEP 00:00:01
+[REPORT]
+INPUT NO
+CONTROLS NO
+SUBCATCHMENTS ALL
+NODES ALL
+LINKS ALL
+"""
+    def run_engine(name,body,kind):
+        inp=OUT/(name+".inp"); rpt=OUT/(name+".rpt"); binary=OUT/(name+".out")
+        inp.write_text(options+body)
+        try:
+            solver.swmm_run(str(inp),str(rpt),str(binary))
+        except Exception as exc:
+            return {"status":"ENGINE_REJECTED_OR_FAILED","error":str(exc),"report":rpt.read_text(errors="replace")[-3500:] if rpt.exists() else ""}
+        handle=output.init()
+        try:
+            output.open(handle,str(binary))
+            n=output.get_times(handle,Time.NUM_PERIODS)
+            step=output.get_times(handle,Time.REPORT_STEP)
+            def metrics(series):
+                return dict(maximum=max(series),sampled_volume_m3=sum(series)*step/1000,periods=len(series))
+            if kind=="rain":
+                return dict(status="SOLVED",runoff=metrics(output.get_subcatch_series(handle,0,SubcatchAttribute.RUNOFF_RATE,0,n-1)))
+            return dict(status="SOLVED",flow=metrics(output.get_link_series(handle,0,LinkAttribute.FLOW_RATE,0,n-1)),max_depth=max(output.get_node_series(handle,0,NodeAttribute.INVERT_DEPTH,0,n-1)),flood=metrics(output.get_node_series(handle,0,NodeAttribute.FLOODING_LOSSES,0,n-1)))
+        finally:
+            output.close(handle)
+    def pump_body(v):
+        return f"""[STORAGE]
+A 410 4 0 FUNCTIONAL 0 0 1 0 0
+[OUTFALLS]
+B 409 FREE NO
+[PUMPS]
+P A B C {v['status']} {v['startupdepth']} {v['shutoffdepth']}
+[CURVES]
+C PUMP2 0 0
+C 0.1 5
+C 4 5
+[DWF]
+A FLOW 2
+"""
+    def conduit_body(v):
+        return f"""[JUNCTIONS]
+A 410 2 0 0 0
+[OUTFALLS]
+B 409 FREE NO
+[CONDUITS]
+C A B 100 0.013 0 0 0 0
+[XSECTIONS]
+C {v['shape']} {v['geom1']} {v['geom2']} 0 0 1
+[DWF]
+A FLOW 100
+"""
+    def rain_body(has_subarea):
+        # Preserve the real exporter parameters; only rename the object and omit the metadata tail.
+        lines=(OUT/"SL4-candidate-subareas.inp").read_text().splitlines()
+        data=next(line for line in lines if line.strip() and not line.startswith((";","[")))
+        values=data.split("\\t") if "\\t" in data else data.split("\t")
+        subarea="S "+ " ".join(values[1:7]) if has_subarea else ""
+        return f"""[RAINGAGES]
+G INTENSITY 0:05 1.0 TIMESERIES R
+[SUBCATCHMENTS]
+S G A 1 80 100 1 0
+[SUBAREAS]
+{subarea}
+[INFILTRATION]
+S 75 5 4 7 0
+[TIMESERIES]
+R 01/01/2020 00:00 0
+R 01/01/2020 00:05 30
+R 01/01/2020 00:30 30
+R 01/01/2020 00:35 0
+R 01/01/2020 02:00 0
+[JUNCTIONS]
+A 410 5 0 0 0
+[OUTFALLS]
+B 409 FREE NO
+[CONDUITS]
+C A B 100 0.013 0 0 0 0
+[XSECTIONS]
+C CIRCULAR 1 0 0 0 1
+"""
+    for cid,body,kind in [("SL1",pump_body,"hydraulic"),("SL3",conduit_body,"hydraulic"),("SL4",None,"rain")]:
+        try:
+            if not result[cid].get("green"):
+                engine[cid]={"status":"NOT_EXECUTED_NATIVE_GATE"}
+                continue
+            if cid=="SL4":
+                model_a,model_b=rain_body(False),rain_body(True)
+            else:
+                model_a,model_b=body(result[cid]["baseline"]),body(result[cid]["candidate"])
+            engine[cid]={"baseline":run_engine(cid+"-baseline",model_a,kind),"candidate":run_engine(cid+"-candidate",model_b,kind)}
+        except Exception:
+            engine[cid]={"status":"HARNESS_FAILURE","trace":traceback.format_exc()}
+except Exception:
+    engine["setup"]={"status":"ENVIRONMENT_OR_HARNESS_FAILURE","trace":traceback.format_exc()}
+print("ENGINE_RESULTS",json.dumps(engine,default=str),flush=True)
+(OUT/"engine-results.json").write_text(json.dumps(engine,default=str,indent=2))
