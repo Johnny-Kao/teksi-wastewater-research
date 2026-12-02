@@ -87,8 +87,10 @@ class TestGep01(TestInterlis):
             logs_next_to_file=True,
             user_interaction=False,
         )
-        self.assertTrue(Path(output_file).is_file(), "Export did not produce an XTF")
-        exported = cards(output_file)
+        requested = Path(output_file)
+        exported_file = requested.with_name(f"{requested.stem}_{config.MODEL_NAME_DSS}{requested.suffix}")
+        self.assertTrue(exported_file.is_file(), f"Export did not produce {exported_file}")
+        exported = cards(exported_file)
         self.assertTrue(set(expected) <= set(exported), "Fixture cards missing after export")
         actual_export = relation_map(exported, role)
         export_mismatches = {tid: (ref, actual_export[tid])
