@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+          ref: 6c384357b43d582f085577717614bb6b420174d1
           persist-credentials: false
 
       - name: Initialize container
@@ -75,7 +75,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         repository: Johnny-Kao/wastewater
-        ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+        ref: 6c384357b43d582f085577717614bb6b420174d1
         persist-credentials: false
     - run: ./datamodel/test/static_tests.sh
 
@@ -97,7 +97,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+          ref: 6c384357b43d582f085577717614bb6b420174d1
           persist-credentials: false
           submodules: recursive
 
@@ -159,7 +159,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+          ref: 6c384357b43d582f085577717614bb6b420174d1
           persist-credentials: false
           submodules: recursive
 
@@ -212,13 +212,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+          ref: 6c384357b43d582f085577717614bb6b420174d1
           fetch-depth: 0
           persist-credentials: false
       - name: Install exact staging head with Aletsch
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "3785faeafc5a98251642086efa5a69ce4fc48d1e"
+          test "$(git rev-parse HEAD)" = "6c384357b43d582f085577717614bb6b420174d1"
           git show 2bbc151fedc2b6ec0578b0ab808b678d299b6eac:datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql > sl1-baseline.sql
           mkdir -p sl1-evidence
           docker compose up --build -d
