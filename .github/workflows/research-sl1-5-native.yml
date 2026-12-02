@@ -41,11 +41,10 @@ jobs:
           set -euo pipefail
           docker compose up --build -d
           for i in $(seq 1 60); do
-            if docker compose exec -T db pg_isready -U postgres; then break; fi
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres && docker compose exec -T db createdb -h 127.0.0.1 -U postgres tww; then break; fi
             sleep 2
           done
-          docker compose exec -T db pg_isready -U postgres
-          docker compose exec -T db createdb -U postgres tww
+          docker compose exec -T db psql -h 127.0.0.1 -U postgres -d tww -c 'SELECT 1'
           docker compose run --rm -T pum -vvv -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
           docker compose images
       - name: Native upstream suite
