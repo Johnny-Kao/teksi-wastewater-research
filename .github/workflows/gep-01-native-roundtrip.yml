@@ -51,6 +51,46 @@ jobs:
           docker compose exec -T db dropdb -U postgres --if-exists tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run native GEP aggregation consequence test
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("datamodel/test/test_catchment_area_totals.py")
+          source = p.read_text()
+          marker = '\n\nif __name__ == "__main__":'
+          method = '''
+              def test_gep01_missing_downstream_link_consequence(self):
+                  downstream, node = self.make_log_card("GEP01 downstream", 2600500)
+                  upstream, _ = self.make_log_card("GEP01 upstream", 2600600)
+                  totals = self.make_totals(node)
+                  for card, area, population_density, wastewater, infiltration in (
+                      (downstream, 10, 20, 2, 1),
+                      (upstream, 40, 20, 8, 4),
+                  ):
+                      self.insert("catchment_area", {
+                          "surface_area": area,
+                          "fk_special_building_ww_current": card,
+                          "population_density_current": population_density,
+                          "waste_water_production_current": wastewater,
+                          "sewer_infiltration_water_production_current": infiltration,
+                      }, schema="tww_od")
+                  fields = ("population", "waste_water_production", "sewer_infiltration_water")
+                  def read():
+                      self.cursor().execute("REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated")
+                      row = self.select("vw_catchment_area_totals_aggregated", totals)
+                      return tuple(row[f] for f in fields)
+                  missing = read()
+                  self.update("log_card", {"fk_next_special_building": downstream}, upstream, schema="tww_od")
+                  connected = read()
+                  print("GEP01 fields:", fields, "missing:", missing, "connected:", connected, flush=True)
+                  self.assertEqual(missing, (200, 2, 1))
+                  self.assertEqual(connected, (1000, 10, 5))
+          '''
+          assert marker in source
+          p.write_text(source.replace(marker, "\n" + method + marker))
+          PY
+          docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -k test_gep01_missing_downstream_link_consequence -s -v
       - name: Run native import and export probe
         working-directory: upstream
         run: |
