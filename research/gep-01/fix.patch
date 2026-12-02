@@ -1,0 +1,24 @@
+diff --git a/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py b/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py
+--- a/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py
++++ b/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_importer_to_intermediate_schema.py
+@@ -1957,7 +1957,8 @@
+                 ),
+                 person_in_charge=row.sachbearbeiter,
+                 remark=row.bemerkung,
+                 fk_main_structure=self.get_pk(row.hauptbauwerkref__REL),
++                fk_next_special_building=self.get_pk(row.naechstes_sbwref__REL),
+                 fk_pwwf_wastewater_node=self.get_pk(row.paa_knotenref__REL),
+                 fk_agency=row.bueroref,
+                 fk_location_municipality=row.standortgemeinderef,
+diff --git a/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py b/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py
+--- a/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py
++++ b/plugin/teksi_wastewater/interlis/interlis_model_mapping/interlis_exporter_to_intermediate_schema.py
+@@ -2523,7 +2523,8 @@
+             stammkarte = self.model_classes_interlis.stammkarte(
+                 **self.vsa_base_common(row, "stammkarte"),
+                 # --- log_card ---
+                 hauptbauwerkref=self.get_tid(row.fk_main_structure__REL),
++                naechstes_sbwref=self.get_tid(row.fk_next_special_building__REL),
+                 steuerung_fernwirkung=self.get_vl(row.control_remote_control__REL),
+                 informationsquelle=self.get_vl(row.information_source__REL),
+                 sachbearbeiter=row.person_in_charge,
