@@ -1,0 +1,131 @@
+name: Research SWMM SL1-SL5 demo prevalence and full export
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/research-sl1-5-demo.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          persist-credentials: false
+      - name: Official PUM with Aletsch demo
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres && docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww; then break; fi
+            sleep 2
+          done
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d tww -c 'SELECT 1'
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056 --demo-data Aletsch
+      - name: Native demo frequency and complete TwwSwmm exporter
+        run: |
+          mkdir -p sl-demo-evidence
+          docker compose run --rm -T --entrypoint python pum - <<'PY'
+          import importlib.util, json, pathlib, traceback
+          import psycopg
+          from psycopg.rows import dict_row
+          root=pathlib.Path('/pum')
+          out=root/'sl-demo-evidence'
+          conn=psycopg.connect('service=pg_tww')
+          evidence={}
+          def query(sql):
+              with conn.cursor(row_factory=dict_row) as cur:
+                  cur.execute(sql)
+                  return cur.fetchall() if cur.description else []
+          def measure(label,sql):
+              try:
+                  with conn.transaction():
+                      evidence[label]=query(sql)
+              except Exception:
+                  evidence[label]={'status':'QUERY_FAILURE','trace':traceback.format_exc()}
+          measure('SL1',"""SELECT count(*) AS exported_pumps, count(*) FILTER (WHERE p.startupdepth IS NOT NULL OR p.shutoffdepth IS NOT NULL) AS populated_thresholds, count(*) FILTER (WHERE (p.startupdepth IS NOT NULL OR p.shutoffdepth IS NOT NULL) AND coalesce(n.bottom_level,0)<>0) AS affected_thresholds FROM tww_app.swmm_vw_pumps p LEFT JOIN tww_od.wastewater_node n ON n.obj_id=p.fromnode""")
+          measure('SL1_database',"""SELECT count(*) AS pumps, count(*) FILTER (WHERE start_level IS NOT NULL OR stop_level IS NOT NULL) AS populated_thresholds FROM tww_od.pump""")
+          measure('SL2',"""SELECT count(*) AS catchments, count(*) FILTER(WHERE fk_wastewater_networkelement_ww_current IS NOT NULL AND fk_wastewater_networkelement_rw_current IS NOT NULL) AS current_separate, count(*) FILTER(WHERE fk_wastewater_networkelement_ww_current IS NOT NULL AND fk_wastewater_networkelement_ww_planned IS NOT NULL) AS both_ww_states FROM tww_od.catchment_area""")
+          measure('SL3',"""SELECT count(*) AS exported_reaches, count(*) FILTER(WHERE v.shape IN ('RECT_CLOSED','ARCH','PARABOLIC')) AS width_dependent, count(*) FILTER(WHERE v.shape IN ('RECT_CLOSED','ARCH','PARABOLIC') AND p.height_width_ratio IS NULL) AS missing_ratio, count(*) FILTER(WHERE v.shape IN ('RECT_CLOSED','ARCH','PARABOLIC') AND p.height_width_ratio IS NULL AND v.geom2=0.002) AS placeholder_width FROM tww_app.swmm_vw_xsections v JOIN tww_od.reach r ON r.obj_id=v.link LEFT JOIN tww_od.pipe_profile p ON p.obj_id=r.fk_pipe_profile""")
+          measure('SL4',"""SELECT (SELECT count(*) FROM tww_app.swmm_vw_subcatchments WHERE state='current') AS current_subcatchments, (SELECT count(*) FROM tww_app.swmm_vw_subareas) AS raw_subareas, (SELECT count(*) FROM tww_app.swmm_vw_subareas WHERE state='current') AS current_exported_subareas, (SELECT count(*) FROM tww_app.swmm_vw_subareas WHERE state IN ('current','planned')) AS planned_exported_subareas""")
+          measure('SL5',"""SELECT count(*) AS exported_weirs, count(*) FILTER(WHERE n.backflow_level_current IS NOT NULL) AS populated_backflow, count(*) FILTER(WHERE p.level_min IS NOT NULL) AS populated_physical_crest FROM tww_app.swmm_vw_weirs w LEFT JOIN tww_od.wastewater_node n ON n.obj_id=w.fromnode LEFT JOIN tww_od.prank_weir p ON p.obj_id=w.name""")
+          measure('dictionary',"""SELECT table_name,field_name,field_description_de,field_unit_de FROM tww_sys.dictionary_od_field WHERE (table_name='pump' AND field_name IN ('start_level','stop_level')) OR (table_name='prank_weir' AND field_name='level_min') OR (table_name='wastewater_node' AND field_name='backflow_level_current')""")
+          module_path=root/'plugin/teksi_wastewater/processing_provider/TwwSwmm.py'
+          spec=importlib.util.spec_from_file_location('native_tww_swmm',module_path)
+          mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+          def section_count(text,section):
+              active=False; count=0
+              for line in text.splitlines():
+                  line=line.strip()
+                  if line.startswith('['):
+                      active=line.upper()==f'[{section}]'
+                  elif active and line and not line.startswith(';'):
+                      count+=1
+              return count
+          def export(name):
+              target=out/(name+'.inp')
+              sw=mod.TwwSwmm('SL demo',None,'current',str(target),str(root/'plugin/teksi_wastewater/swmm_templates/default_teksi_swmm_parameters.inp'),str(out/(name+'.rpt')),str(out/(name+'.out')),None)
+              sw.con=conn
+              sw.write_input(None,[],[])
+              text=target.read_text()
+              return {sec:section_count(text,sec) for sec in ['SUBCATCHMENTS','SUBAREAS','DWF','PUMPS','XSECTIONS','WEIRS']}
+          def patch(file,pairs):
+              sql=(root/'datamodel/app/view/swmm_views'/file).read_text()
+              for old,new in pairs:
+                  if old not in sql: raise RuntimeError(old)
+                  sql=sql.replace(old,new)
+              query(sql)
+          try:
+              evidence['full_export_baseline']=export('baseline')
+              before=query("SELECT node,state,sum(baseline) AS total FROM tww_app.swmm_vw_dwf GROUP BY node,state ORDER BY node,state")
+              patch('10_vw_swmm_subareas.sql',[('state as state,',"CASE WHEN state IN ('rw_current','ww_current') THEN 'current' ELSE 'planned' END as state,")])
+              patch('11_vw_swmm_dwf.sql',[(f'WHEN fk_wastewater_networkelement_{s} is not null',f"WHEN type_ca = '{s}'") for s in ['ww_current','ww_planned','rw_current','rw_planned']])
+              patch('16_vw_swmm_pumps.sql',[('pu.start_level as StartupDepth','(pu.start_level-coalesce(wn.bottom_level,0))::numeric(7,3) as StartupDepth'),('pu.stop_level as ShutoffDepth','(pu.stop_level-coalesce(wn.bottom_level,0))::numeric(7,3) as ShutoffDepth')])
+              patch('23_vw_swmm_xsections.sql',[('WHEN pp.height_width_ratio IS NULL THEN 0.002','WHEN pp.height_width_ratio IS NULL THEN coalesce(nullif(re.clear_height,0)/1000::float,0.1)'),('ELSE 0.002  --TODO','ELSE coalesce(nullif(re.clear_height,0)/1000::float,0.1)  --TODO')])
+              after=query("SELECT node,state,sum(baseline) AS total FROM tww_app.swmm_vw_dwf GROUP BY node,state ORDER BY node,state")
+              evidence['DWF_demo_differential']={'before':before,'after':after}
+              evidence['full_export_candidate']=export('candidate')
+          except Exception:
+              evidence['full_export_error']=traceback.format_exc()
+          finally:
+              conn.rollback();conn.close()
+          print('DEMO_RESULTS',json.dumps(evidence,default=str),flush=True)
+          (out/'demo-results.json').write_text(json.dumps(evidence,default=str,indent=2))
+          PY
+      - name: Try original complete input with SWMM engine
+        if: always()
+        run: |
+          docker compose run --rm -T --entrypoint python pum - <<'PY'
+          import json,pathlib,subprocess,sys
+          out=pathlib.Path('/pum/sl-demo-evidence')
+          subprocess.run([sys.executable,'-m','pip','install','--target','/tmp/sl-swmm-toolkit','swmm-toolkit==0.17.0'],check=True)
+          sys.path.insert(0,'/tmp/sl-swmm-toolkit')
+          from swmm.toolkit import solver
+          result={}
+          for name in ('baseline','candidate'):
+              inp=out/(name+'.inp'); rpt=out/(name+'.rpt')
+              if not inp.exists():
+                  result[name]={'status':'NOT_EXECUTED_NO_EXPORT'}
+                  continue
+              try:
+                  solver.swmm_run(str(inp),str(rpt),str(out/(name+'.out')))
+                  result[name]={'status':'SOLVED'}
+              except Exception as exc:
+                  result[name]={'status':'ENGINE_REJECTED_OR_FAILED','error':str(exc),'report':rpt.read_text(errors='replace')[-4000:] if rpt.exists() else ''}
+          print('FULL_ENGINE_RESULTS',json.dumps(result),flush=True)
+          (out/'full-engine-results.json').write_text(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sl-demo-evidence
+          path: sl-demo-evidence/
+          if-no-files-found: warn
+      - name: cleanup
+        if: always()
+        run: docker compose down -v
