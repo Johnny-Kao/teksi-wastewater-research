@@ -1,0 +1,355 @@
+name: Research P0 SWMM clean regression branches
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/research-swmm-p0-clean.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: research-swmm-p0-clean
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    outputs:
+      sl1: ${{ steps.branches.outputs.sl1 }}
+      sl4: ${{ steps.branches.outputs.sl4 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create two independent clean commits per candidate
+        id: branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE=2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add research https://github.com/Johnny-Kao/teksi-wastewater-research.git
+          git switch -c research/sl1-pump-depth "$BASE"
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql")
+          s = p.read_text()
+          for field, alias in (("start_level", "StartupDepth"), ("stop_level", "ShutoffDepth")):
+              old = f"pu.{field} as {alias}"
+              assert s.count(old) == 1
+              s = s.replace(old, f"(pu.{field} - coalesce(wn.bottom_level,0))::numeric(7,3) as {alias}")
+          p.write_text(s)
+          PY
+          git add datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql
+          git commit -m 'fix: export SWMM pump thresholds relative to the inlet invert'
+          cat > datamodel/test/test_swmm_pump_depth.py <<'PY'
+          import os
+          import unittest
+          from decimal import Decimal
+
+          import psycopg
+
+          from .utils import DEFAULT_PG_SERVICE, DbTestBase
+
+
+          class TestSwmmPumpDepth(unittest.TestCase, DbTestBase):
+              @classmethod
+              def setUpClass(cls):
+                  pgservice = os.environ.get("PGSERVICE") or DEFAULT_PG_SERVICE
+                  cls.conn = psycopg.connect(f"service={pgservice}")
+
+              @classmethod
+              def tearDownClass(cls):
+                  cls.conn.rollback()
+                  cls.conn.close()
+
+              def make_node(self, identifier, x, bottom_level):
+                  status = self.execute(
+                      "SELECT code FROM tww_vl.wastewater_structure_status WHERE vsacode=8493"
+                  )
+                  structure = self.insert(
+                      "vw_tww_wastewater_structure",
+                      {
+                          "identifier": identifier,
+                          "ws_type": "manhole",
+                          "status": status,
+                          "situation3d_geometry": self.make_point_2d(x, 1200000),
+                          "wn_bottom_level": bottom_level,
+                      },
+                  )
+                  return self.select("vw_tww_wastewater_structure", structure)["wn_obj_id"]
+
+              def make_pump(self, inlet, outlet, start, stop):
+                  pump = self.insert(
+                      "vw_pump",
+                      {
+                          "identifier": "SWMM pump",
+                          "fk_wastewater_node": inlet,
+                          "fk_overflow_to": outlet,
+                          "start_level": start,
+                          "stop_level": stop,
+                      },
+                  )
+                  row = self.select("swmm_vw_pumps", pump, attrname="name")
+                  self.assertIsNotNone(row)
+                  self.assertEqual(row["fromnode"], inlet)
+                  self.assertEqual(row["tonode"], outlet)
+                  return row["startupdepth"], row["shutoffdepth"]
+
+              def test_thresholds_are_relative_to_inlet(self):
+                  inlet = self.make_node("Pump inlet", 2600000, 410)
+                  outlet = self.make_node("Pump outlet", 2600010, 409)
+                  junction = self.select("swmm_vw_junctions", inlet, attrname="name")
+                  self.assertEqual(junction["invertelev"], Decimal("410"))
+                  self.assertEqual(
+                      self.make_pump(inlet, outlet, Decimal("412.5"), Decimal("411")),
+                      (Decimal("2.5"), Decimal("1")),
+                  )
+
+              def test_null_thresholds_are_preserved(self):
+                  inlet = self.make_node("Null pump inlet", 2600020, 410)
+                  outlet = self.make_node("Null pump outlet", 2600030, 409)
+                  self.assertEqual(self.make_pump(inlet, outlet, None, None), (None, None))
+
+              def test_missing_invert_matches_junction_default(self):
+                  inlet = self.make_node("Unknown invert", 2600040, None)
+                  outlet = self.make_node("Default pump outlet", 2600050, 409)
+                  junction = self.select("swmm_vw_junctions", inlet, attrname="name")
+                  self.assertEqual(junction["invertelev"], Decimal("0"))
+                  self.assertEqual(
+                      self.make_pump(inlet, outlet, Decimal("2.5"), Decimal("1")),
+                      (Decimal("2.5"), Decimal("1")),
+                  )
+          PY
+          git add datamodel/test/test_swmm_pump_depth.py
+          git commit -m 'test: cover SWMM pump threshold elevations and defaults'
+          SL1=$(git rev-parse HEAD)
+          git switch -c research/sl4-subareas-state "$BASE"
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("datamodel/app/view/swmm_views/10_vw_swmm_subareas.sql")
+          s = p.read_text()
+          old = "  state as state,"
+          assert s.count(old) == 1
+          s = s.replace(old, """  CASE
+              WHEN state IN ('rw_current', 'ww_current') THEN 'current'
+              ELSE 'planned'
+            END as state,""")
+          p.write_text(s)
+          PY
+          git add datamodel/app/view/swmm_views/10_vw_swmm_subareas.sql
+          git commit -m 'fix: export SWMM subareas for current and planned states'
+          cat > datamodel/test/test_swmm_subareas_state.py <<'PY'
+          import os
+          import unittest
+          from decimal import Decimal
+
+          import psycopg
+
+          from .utils import DEFAULT_PG_SERVICE, DbTestBase
+
+
+          class TestSwmmSubareasState(unittest.TestCase, DbTestBase):
+              @classmethod
+              def setUpClass(cls):
+                  pgservice = os.environ.get("PGSERVICE") or DEFAULT_PG_SERVICE
+                  cls.conn = psycopg.connect(f"service={pgservice}")
+
+              @classmethod
+              def tearDownClass(cls):
+                  cls.conn.rollback()
+                  cls.conn.close()
+
+              def make_node(self, identifier, x):
+                  structure = self.insert(
+                      "vw_tww_wastewater_structure",
+                      {
+                          "identifier": identifier,
+                          "ws_type": "manhole",
+                          "situation3d_geometry": self.make_point_2d(x, 1200000),
+                      },
+                  )
+                  return self.select("vw_tww_wastewater_structure", structure)["wn_obj_id"]
+
+              def make_catchment(self):
+                  wastewater = self.make_node("Wastewater outlet", 2600100)
+                  rainwater = self.make_node("Rainwater outlet", 2600110)
+                  return self.insert(
+                      "catchment_area",
+                      {
+                          "surface_area": 5,
+                          "fk_wastewater_networkelement_ww_current": wastewater,
+                          "fk_wastewater_networkelement_ww_planned": wastewater,
+                          "fk_wastewater_networkelement_rw_current": rainwater,
+                          "fk_wastewater_networkelement_rw_planned": rainwater,
+                      },
+                      schema="tww_od",
+                  )
+
+              def test_subareas_use_same_states_as_subcatchments(self):
+                  catchment = self.make_catchment()
+                  prefix = catchment.replace(" ", "_")
+                  expected = {
+                      (f"{prefix}_{kind}_{state}", state)
+                      for kind in ("rw", "ww")
+                      for state in ("current", "planned")
+                  }
+                  cur = self.cursor()
+                  cur.execute(
+                      "SELECT name, state FROM tww_app.swmm_vw_subcatchments WHERE tag=%s",
+                      (catchment,),
+                  )
+                  self.assertCountEqual(cur.fetchall(), expected)
+                  cur.execute(
+                      "SELECT subcatchment, state FROM tww_app.swmm_vw_subareas WHERE tag=%s",
+                      (catchment,),
+                  )
+                  self.assertCountEqual(cur.fetchall(), expected)
+
+              def test_names_and_default_parameters_are_preserved(self):
+                  catchment = self.make_catchment()
+                  prefix = catchment.replace(" ", "_")
+                  cur = self.cursor()
+                  cur.execute(
+                      """
+                      SELECT subcatchment, nimperv, nperv, simperv, sperv, pctzero, routeto
+                      FROM tww_app.swmm_vw_subareas WHERE tag=%s
+                      """,
+                      (catchment,),
+                  )
+                  defaults = (
+                      Decimal("0.01"),
+                      Decimal("0.1"),
+                      Decimal("0.05"),
+                      Decimal("0.05"),
+                      25,
+                      "OUTLET",
+                  )
+                  self.assertCountEqual(
+                      cur.fetchall(),
+                      [
+                          (f"{prefix}_{kind}_{state}", *defaults)
+                          for kind in ("rw", "ww")
+                          for state in ("current", "planned")
+                      ],
+                  )
+
+              def test_unconnected_catchment_is_not_exported(self):
+                  catchment = self.insert(
+                      "catchment_area", {"surface_area": 5}, schema="tww_od"
+                  )
+                  self.assertEqual(
+                      self.execute(
+                          "SELECT count(*) FROM tww_app.swmm_vw_subareas WHERE tag=%s",
+                          (catchment,),
+                      ),
+                      0,
+                  )
+          PY
+          git add datamodel/test/test_swmm_subareas_state.py
+          git commit -m 'test: cover SWMM subarea state filtering and unchanged names'
+          SL4=$(git rev-parse HEAD)
+          for head in "$SL1" "$SL4"; do
+            test "$(git rev-list --count "$BASE..$head")" = 2
+            git diff --check "$BASE" "$head"
+            git diff --stat "$BASE" "$head"
+            git log --oneline "$BASE..$head"
+          done
+          gh auth setup-git
+          git push --atomic research "$BASE:refs/heads/research/upstream-2bbc151f" "$SL1:refs/heads/research/sl1-pump-depth" "$SL4:refs/heads/research/sl4-subareas-state"
+          git ls-remote research refs/heads/research/upstream-2bbc151f refs/heads/research/sl1-pump-depth refs/heads/research/sl4-subareas-state
+          echo "sl1=$SL1" >> "$GITHUB_OUTPUT"
+          echo "sl4=$SL4" >> "$GITHUB_OUTPUT"
+  native:
+    needs: prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: "True"
+      SL1: ${{ needs.prepare.outputs.sl1 }}
+      SL4: ${{ needs.prepare.outputs.sl4 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: research/upstream-2bbc151f
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare shared native environment
+        run: |
+          set -euo pipefail
+          git cat-file -e "$SL1^{commit}"
+          git cat-file -e "$SL4^{commit}"
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres
+          mkdir -p p0-evidence
+          docker compose images
+      - name: Exact baseline RED with independent controls
+        run: |
+          set -euo pipefail
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
+          git show "$SL1:datamodel/test/test_swmm_pump_depth.py" > datamodel/test/test_swmm_pump_depth.py
+          git show "$SL4:datamodel/test/test_swmm_subareas_state.py" > datamodel/test/test_swmm_subareas_state.py
+          set +e
+          docker compose run --rm -T --entrypoint pytest pum -v datamodel/test/test_swmm_pump_depth.py datamodel/test/test_swmm_subareas_state.py --junitxml=/pum/p0-evidence/baseline.xml
+          code=$?
+          set -e
+          test "$code" = 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("p0-evidence/baseline.xml").findall(".//testcase")
+          expected = {"test_thresholds_are_relative_to_inlet", "test_subareas_use_same_states_as_subcatchments"}
+          failed = {c.attrib["name"] for c in cases if c.find("failure") is not None}
+          assert len(cases) == 6, [(c.attrib, c.find("failure")) for c in cases]
+          assert not any(c.find("error") is not None or c.find("skipped") is not None for c in cases)
+          assert failed == expected, failed
+          for c in cases:
+              failure = c.find("failure")
+              if failure is not None:
+                  assert "AssertionError" in (failure.text or ""), failure.text
+          print("BASELINE: exact two intended assertion failures; four controls pass")
+          PY
+          rm datamodel/test/test_swmm_pump_depth.py datamodel/test/test_swmm_subareas_state.py
+      - name: SL1 clean branch full native suite
+        run: |
+          set -euo pipefail
+          git checkout --detach "$SL1"
+          git rev-parse HEAD
+          docker compose exec -T -e PGPASSWORD=postgres db dropdb -h 127.0.0.1 -U postgres tww
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
+          ./datamodel/test/static_tests.sh
+          docker compose run --rm -T --entrypoint pytest pum -v datamodel --junitxml=/pum/p0-evidence/sl1-green.xml
+      - name: SL4 clean branch full native suite
+        if: success()
+        run: |
+          set -euo pipefail
+          git checkout --detach "$SL4"
+          git rev-parse HEAD
+          docker compose exec -T -e PGPASSWORD=postgres db dropdb -h 127.0.0.1 -U postgres tww
+          docker compose exec -T -e PGPASSWORD=postgres db createdb -h 127.0.0.1 -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p modification_agxx false -p webgis false -p SRID 2056
+          ./datamodel/test/static_tests.sh
+          docker compose run --rm -T --entrypoint pytest pum -v datamodel --junitxml=/pum/p0-evidence/sl4-green.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p0-native-regression-evidence
+          path: p0-evidence/
+          if-no-files-found: warn
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
