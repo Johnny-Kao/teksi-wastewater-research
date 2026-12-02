@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Johnny-Kao/wastewater
-          ref: 3785faeafc5a98251642086efa5a69ce4fc48d1e
+          ref: 6c384357b43d582f085577717614bb6b420174d1
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7
