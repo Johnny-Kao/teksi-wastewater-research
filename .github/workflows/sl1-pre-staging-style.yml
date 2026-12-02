@@ -1,0 +1,35 @@
+name: SL1 pre-staging style and diff audit
+on:
+  push:
+    branches: [research/sl1-5-swmm-native-gc]
+    paths: [.github/workflows/sl1-pre-staging-style.yml]
+permissions:
+  contents: read
+jobs:
+  style:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/teksi-wastewater-research
+          ref: ea13df9a15b28b1c0d6e9c565865203fc22a6d8c
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Audit exact research delta and run upstream hooks
+        run: |
+          set -euo pipefail
+          BASE=2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          git rev-parse HEAD
+          test "$(git rev-list --count "$BASE"..HEAD)" = 2
+          git diff --check "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
+          test "$(git diff --name-only "$BASE" HEAD)" = "$(printf '%s\n' datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql datamodel/test/test_swmm_pump_depth.py)"
+          python -m pip install pre-commit
+          set +e
+          pre-commit run --files datamodel/app/view/swmm_views/16_vw_swmm_pumps.sql datamodel/test/test_swmm_pump_depth.py --show-diff-on-failure
+          code=$?
+          git diff
+          exit "$code"
