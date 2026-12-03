@@ -1,0 +1,488 @@
+name: CI A+B exact-head staging validation
+on:
+  push:
+    branches: [research/ci-ab-staging-gc]
+    paths: [.github/workflows/ci-ab-staging.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cold-start:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+      - name: 10 fresh PostGIS starts per shard (paired socket and TCP observations)
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, time
+          def cmd(*args, check=False):
+              return subprocess.run(args, capture_output=True, text=True, check=check, timeout=120)
+          def compose(*args, check=False):
+              return cmd('docker','compose',*args,check=check)
+          def ready(tcp=False):
+              return compose('exec','-T','db','pg_isready',*(['-h','127.0.0.1'] if tcp else []),'-U','postgres').returncode == 0
+          compose('pull','db',check=True)
+          rows=[]
+          for i in range(10):
+              compose('down','-v','--remove-orphans',check=True)
+              try:
+                  compose('up','-d','db',check=True)
+                  start=time.monotonic()
+                  while not ready():
+                      if time.monotonic()-start>120: raise RuntimeError('socket timeout')
+                      time.sleep(.1)
+                  socket_ms=round((time.monotonic()-start)*1000)
+                  tcp_at_socket=ready(True)
+                  original=compose('exec','-T','db','dropdb','-U','postgres','--if-exists','ci_probe')
+                  while not ready(True):
+                      if time.monotonic()-start>120: raise RuntimeError('TCP timeout')
+                      time.sleep(.1)
+                  tcp_ms=round((time.monotonic()-start)*1000)
+                  fixed=compose('exec','-T','db','createdb','-U','postgres','ci_probe')
+                  assert fixed.returncode==0, fixed.stderr
+                  compose('exec','-T','db','dropdb','-U','postgres','ci_probe',check=True)
+                  row=dict(trial=i+1,socket_ms=socket_ms,tcp_ms=tcp_ms,tcp_at_socket=tcp_at_socket,original_dropdb_rc=original.returncode,original_stderr=original.stderr,fixed_createdb_rc=fixed.returncode)
+                  rows.append(row)
+                  print('CI_COLD_START',json.dumps(row),flush=True)
+              finally:
+                  compose('logs','db')
+                  compose('down','-v','--remove-orphans',check=True)
+          print('CI_COLD_SUMMARY',json.dumps(dict(trials=len(rows),early_socket=sum(not r['tcp_at_socket'] for r in rows),baseline_fail=sum(r['original_dropdb_rc']!=0 for r in rows),fixed_fail=sum(r['fixed_createdb_rc']!=0 for r in rows))),flush=True)
+          PY
+      - name: Timeout negative control on stopped database
+        run: |
+          set +e
+          timeout 5s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+          rc=$?
+          test "$rc" = 124
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+
+  path-matrix:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: pip install pyyaml
+      - name: Baseline versus candidate path-filter contract
+        run: |
+          python3 - <<'PY'
+          import subprocess, yaml
+          from pathlib import Path
+          base='2bbc151fedc2b6ec0578b0ab808b678d299b6eac'
+          cases=['docker-compose.yml','.env.example','plugin/.docker/Dockerfile','datamodel/test/test_swmm.py','plugin/tests/qgis/test_interlis_various.py','project/teksi_wastewater.qgs','README.md','docs/index.rst']
+          expected={
+              'plugin-test.yml': [True,True,True,True,True,True,False,False],
+              'datamodel-test.yml': [True,False,False,True,False,False,False,False],
+              'datamodel-dumps-documentation.yml': [True,True,False,True,False,False,False,False],
+          }
+          def matches(pat,name):
+              if pat.endswith('/**'): return name.startswith(pat[:-2])
+              assert '*' not in pat, pat
+              return pat == name
+          for wf,values in expected.items():
+              f='.github/workflows/'+wf
+              old=yaml.load(subprocess.check_output(['git','show',base+':'+f],text=True),Loader=yaml.BaseLoader)
+              new=yaml.load(Path(f).read_text(),Loader=yaml.BaseLoader)
+              for event in ('pull_request','push'):
+                  oldpaths=old['on'][event].get('paths')
+                  newpaths=new['on'][event].get('paths')
+                  if oldpaths is None:
+                      assert newpaths is None
+                      continue
+                  for path,want in zip(cases,values):
+                      before=any(matches(p,path) for p in oldpaths)
+                      after=any(matches(p,path) for p in newpaths)
+                      print(wf,event,path,before,after)
+                      assert after==want, (wf,event,path,want)
+                      assert not before or after
+                  assert any(matches(p,f) for p in newpaths)
+          PY
+
+
+  datamodel-tests:
+    name: Run unit tests on datamodel
+    runs-on: ubuntu-26.04
+
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - modification_agxx: false
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: true
+          webgis: false
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: true
+          srid: 2056
+
+        - modification_agxx: false
+          webgis: false
+          srid: 21781
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+
+      - name: Initialize container
+        run: |
+          docker compose up --build -d
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              echo "Waiting for PostgreSQL to be ready..."
+              sleep 2
+            done
+          '
+          # create the database
+          docker compose exec db createdb -U postgres ${DB_NAME}
+          docker compose run pum \
+              -vvv -p ${PGSERVICE} -d datamodel install \
+              -p modification_agxx ${{ matrix.modification_agxx}} \
+              -p webgis ${{ matrix.webgis}} \
+              -p SRID ${{ matrix.srid }}
+
+      - name: Run tests
+        if: matrix.srid == 2056
+        run:  docker compose run --entrypoint pytest pum datamodel
+
+      - name: Docker logs
+        if: failure()
+        run: docker compose logs db pum
+
+
+  static-tests:
+    name: Run static tests on datamodel
+    runs-on: ubuntu-26.04
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: Johnny-Kao/wastewater
+        ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+        persist-credentials: false
+    - run: ./datamodel/test/static_tests.sh
+
+
+  plugin-tests:
+    name: Run unit tests on plugin
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Docker build
+        run: docker compose --profile qgis up --build -d
+
+      - name: Wait for DB
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              echo "Waiting for PostgreSQL..."
+              sleep 2
+            done
+          '
+
+      - name: Initialize database
+        run: |
+          docker compose exec db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Compare original explicit collection and directory discovery
+        run: |
+          set -euo pipefail
+          docker compose exec -T qgis sh -c "xvfb-run pytest --collect-only -q /usr/src/plugin/tests/qgis/test_interlis.py /usr/src/plugin/tests/qgis/test_project_configuration.py /usr/src/plugin/tests/qgis/test_swmm_hydraulic_load.py -c /usr/src/plugin/pytest.ini" > /tmp/old-collection
+          docker compose exec -T qgis sh -c "xvfb-run pytest --collect-only -q /usr/src/plugin/tests/qgis -c /usr/src/plugin/pytest.ini" > /tmp/new-collection
+          python3 - <<'PY'
+          from pathlib import Path
+          def nodes(p):
+              return {l.strip() for l in Path(p).read_text().splitlines() if '::' in l and '.py::' in l}
+          old,new=nodes('/tmp/old-collection'),nodes('/tmp/new-collection')
+          print('BASELINE',len(old),'CANDIDATE',len(new),'ADDED',sorted(new-old),'REMOVED',sorted(old-new))
+          assert old and old <= new
+          assert any('test_interlis_various.py::TestVarious::test_logger' in n for n in new-old)
+          assert sum('::test_dss_dataset_import_export' in n for n in new)==1
+          PY
+      - name: Run QGIS tests (except DSS)
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis \
+              -k 'not test_dss_dataset_import_export' \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: Reset database
+        run: |
+          docker compose exec db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Run QGIS DSS test
+        run: |
+          docker compose exec qgis \
+            sh -c "xvfb-run pytest \
+              /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export \
+              -v -c /usr/src/plugin/pytest.ini"
+
+      - name: docker logs
+        if: always()
+        run: docker compose logs db
+
+
+  plugin-tests-no-qgis:
+    name: Run unit tests on cli
+    runs-on: ubuntu-24.04
+    env:
+      DB_NAME: tww
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+
+      - name: Start services
+        run: docker compose up db qgis -d
+
+      - name: Wait for DB
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              echo "Waiting for PostgreSQL..."
+              sleep 2
+            done
+          '
+
+      - name: Init DB
+        run: |
+          docker compose exec db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run pum -p pg_tww -d datamodel install -p SRID 2056
+
+      - name: Run pytest (no QGIS Python library)
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+
+      - name: Show logs
+        if: always()
+        run: docker compose logs db
+
+
+  datamodel-dumps:
+    name: Create dumps and schemaspy of datamodel
+    runs-on: ubuntu-26.04
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      DEMO_DATA: Aletsch
+      COMPOSE_PROFILES: schemaspy
+      COMPOSE_PROJECT_NAME: wastewater
+
+    strategy:
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+
+      - name: Setup env
+        run: cp .env.example .env
+
+      - name: Initialize container
+        run: |
+          docker compose up -d --build
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              echo "Waiting for PostgreSQL to be ready..."
+              sleep 3
+            done
+          '
+          docker compose exec db createdb -U postgres ${DB_NAME}
+          docker compose exec db createdb -U postgres ${DB_NAME}_demo
+          docker compose run pum -vvv -p ${PGSERVICE} -d datamodel install -p SRID 2056
+          docker compose run pum -vvv -p ${PGSERVICE}_demo -d datamodel install -p SRID 2056 --demo-data ${DEMO_DATA}
+
+      - name: Create dumps
+        run: |
+          VERSION=${{ inputs.release_tag || github.event.release.tag_name || 'dev' }}
+          docker compose exec db pg_dump -U postgres --format custom --exclude-schema=public --blobs --compress 5 --file /dump/${DB_NAME}-${VERSION}-db-dump.backup ${DB_NAME}
+          docker compose exec db pg_dump -U postgres --format plain --exclude-schema=public --file /dump/${DB_NAME}-${VERSION}-db-dump.sql ${DB_NAME}
+          docker compose exec db pg_dump -U postgres --format plain --schema=${DB_NAME}_app --file /dump/${DB_NAME}-${VERSION}-db-app.sql ${DB_NAME}
+          docker compose exec db pg_dump -U postgres --format custom --exclude-schema=public --blobs --compress 5 --file /dump/${DB_NAME}-${VERSION}-db-dump-with-demo.backup ${DB_NAME}_demo
+          docker compose exec db pg_dump -U postgres --format plain --exclude-schema=public --file /dump/${DB_NAME}-${VERSION}-db-dump-with-demo.sql ${DB_NAME}_demo
+          mkdir -p datamodel/artifacts/
+          docker compose cp db:/dump/. ./datamodel/artifacts/
+
+      - name: Schemaspy
+        run:  docker compose up schemaspy
+
+      - name: Docker logs
+        if: failure()
+        run: docker compose logs db
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: datamodel-dumps
+          path: datamodel/artifacts/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: datamodel-schemaspy
+          path: datamodel/schemaspy/
+          if-no-files-found: error
+
+      - name: Zip datamodel dumps
+        run: |
+           zip -r datamodel-dumps.zip datamodel/artifacts
+
+      - name: Zip schemaspy output
+        run: zip -r datamodel-schemaspy.zip datamodel/schemaspy
+
+
+
+  translation-db-and-source:
+    name: Update project translations
+    runs-on: ubuntu-26.04
+
+    env:
+      COMPOSE_PROFILES: qgis
+      MODULE_NAME: tww
+      QGS_PROJECT_TITLE: TWW
+      QGS_PROJECT_FILE: teksi_wastewater
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          persist-credentials: false
+
+      - name: Start Docker compose
+        run: |
+          docker compose up --build -d
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              echo "Waiting for PostgreSQL to be ready..."
+              sleep 2
+            done
+          '
+          docker compose exec db createdb -U postgres ${DB_NAME}
+          docker compose run pum -vvv -p ${PGSERVICE} -d datamodel install -p SRID 2056
+
+      - name: Translate (create sources)
+        run: docker compose exec qgis sh -c "xvfb-run /usr/src/project/scripts/project-translation-create-source.py /usr/src/project/${QGS_PROJECT_FILE}.qgs"
+
+      - name: Docker logs
+        if: failure()
+        run: docker compose logs db
+
+
+  staging-style:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 6784f595627be1d008cca18656c8c0c53e8e800c
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Verify staging identity and changed-file allowlist
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          base='2bbc151fedc2b6ec0578b0ab808b678d299b6eac'
+          assert git('rev-parse','HEAD')=='6784f595627be1d008cca18656c8c0c53e8e800c'
+          assert git('merge-base',base,'HEAD')==base
+          assert git('rev-list','--count',base+'..HEAD')=='2'
+          expected={'.github/workflows/plugin-test.yml','.github/workflows/datamodel-test.yml','.github/workflows/datamodel-dumps-documentation.yml','.github/workflows/project-translation-package.yml','plugin/tests/no_qgis/conftest.py'}
+          assert set(git('diff','--name-only',base,'HEAD').splitlines())==expected
+          subprocess.run(['git','diff','--check',base,'HEAD'],check=True)
+          print(git('log','--format=%H %an %s',base+'..HEAD'))
+          PY
+      - name: Upstream pre-commit on exact diff
+        run: |
+          pip install pre-commit
+          pre-commit run --from-ref 2bbc151fedc2b6ec0578b0ab808b678d299b6eac --to-ref 6784f595627be1d008cca18656c8c0c53e8e800c
+          git diff --exit-code
