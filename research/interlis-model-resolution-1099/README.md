@@ -1,0 +1,5 @@
+# Research #1099 — model resolution comparison
+
+Native upstream pinned to 731ce6a; no production change or upstream PR.
+A cold native Java resolver/cache; B same native cache retained; C seven directly fetched SHA-256-pinned models with fresh cache, explicit modeldir and QGIS container on isolated internal Docker network with database only.
+Native 11 CLI tests each; DB fixture resets per phase. Metrics: wall time, container CPU usage delta, network-interface bytes (includes DB traffic), cumulative container memory peak (not independent per-phase peak), cache file changes and available resolver lookup log lines (not HTTP request counts). Export XML DATASECTION canonical hashes exclude HEADERSECTION; differences need investigation, not silently normalized away. One runner/one sample each; no long-term success rate or performance guarantee. Prefetch time separate; C measures test phase, not cache provisioning. No model bytes committed or uploaded; only hashes and logs. B warm status requires observed cache files. No production changes, external-site writes, or new upstream issue.

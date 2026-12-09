@@ -1,0 +1,30 @@
+[
+  [
+    "https://models.interlis.ch/refhb23/Units-20120220.ili",
+    "45a233d3f2a681f2573965fb9ee6a98d279bdadbca94107874a22aa0c733a92d"
+  ],
+  [
+    "https://models.interlis.ch/refhb23/CoordSys.ili",
+    "7a7ce05144b6cc49d9f71aeca4c171cff79eaa24de8eee2de9ad5a75ddae8d7e"
+  ],
+  [
+    "https://405.sia.ch/models/2015/Base_d-20181005.ili",
+    "f92558708c6a2ce3a2747918f84d781dbbcf1ef6965d001b4a4cfe6e9cac650d"
+  ],
+  [
+    "https://vsa.ch/models/2020_1/SIA405_Base_Abwasser_1_2_d_LV95-20231018.ili",
+    "d368a421e126dd7aba8d4cac27761089469590a4d0fcaed4d47f55241f0a63c6"
+  ],
+  [
+    "https://vsa.ch/models/2020_1/SIA405_Abwasser_2020_1_2_d_LV95-20251129.ili",
+    "dfb6e30f4ee8764f609dbe4c662103b60fe096681218fa6c16a2b5524dce6cc0"
+  ],
+  [
+    "https://vsa.ch/models/2020_1/VSA_DSS_2020_1_2_d_LV95-20251129.ili",
+    "8d6aab1cd148e93fac741a05613a6c6e8cf23789a5ddbd535c86993a12ab416e"
+  ],
+  [
+    "https://vsa.ch/models/2020_1/VSA_KEK_2020_1_2_d_LV95-20260717.ili",
+    "46d0c611575613374543b716b362762e87090b3696c5f8f7d251cb3eb0925491"
+  ]
+]
