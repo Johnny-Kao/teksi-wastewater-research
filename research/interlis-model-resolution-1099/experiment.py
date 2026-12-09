@@ -87,6 +87,26 @@ qgis = docker("compose","ps","-q","qgis")
 db = docker("compose","ps","-q","db")
 assert qgis and db
 
+# Bootstrap the same Java executable that upstream normally downloads lazily.
+# Do not run any model resolution or import/export before the offline phase.
+bootstrap = """
+from pathlib import Path
+from teksi_wastewater.interlis.utils.ili2db import InterlisTools
+from teksi_wastewater.interlis import config
+import hashlib
+import json
+tool = InterlisTools()
+paths = [Path(tool.ili2pg_executable_path), Path(config.ILIVALIDATOR)]
+assert all(p.is_file() for p in paths), paths
+print("JAVA_TOOL_PREFLIGHT", json.dumps([{"name": p.name, "bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in paths]))
+"""
+start=time.monotonic()
+prep=call(["docker","compose","exec","-T","qgis","sh","-c","cd /usr/src/plugin && python3 -c "+__import__("shlex").quote(bootstrap)],capture_output=True)
+print(prep.stdout,prep.stderr,flush=True)
+assert prep.returncode==0 and "JAVA_TOOL_PREFLIGHT" in prep.stdout, "Java tool bootstrap failed"
+results["java_tool_bootstrap_seconds"]=round(time.monotonic()-start,3)
+assert not cache_inventory(), "Bootstrap unexpectedly populated model cache"
+
 def phase(label, local=False, selected=None, modeldir="/usr/src/.research-models"):
     if OUTPUT.exists():
         for p in OUTPUT.iterdir():
