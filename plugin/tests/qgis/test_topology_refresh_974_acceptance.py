@@ -98,6 +98,7 @@ def test_refresh_after_add_move_delete_and_repeated_refresh(network):
     end = QgsPointXY(2600100, 1200000)
     old_mh = QgsPointXY(2600130, 1200000)
     new_mh = QgsPointXY(2600130, 1200030)
+    moved_end = QgsPointXY(2600100, 1200030)
     messages = []
     manager.message_emitted.connect(lambda *args: messages.append(args))
 
@@ -108,12 +109,12 @@ def test_refresh_after_add_move_delete_and_repeated_refresh(network):
         assert len(messages) == 2 and all(m[0] == "Success" for m in messages), messages
         return _assert_consistent(manager, node, edge)
 
-    def check_base():
+    def check_base(endpoint):
         _trace(manager, tools[0], start, from_id, {from_id, to_id}, False)
-        _trace(manager, tools[1], end, to_id, {from_id, to_id}, True)
+        _trace(manager, tools[1], endpoint, to_id, {from_id, to_id}, True)
 
     _assert_consistent(manager, node, edge)
-    check_base()
+    check_base(end)
     mh_id = None
     try:
         mh_id = _query(
@@ -143,6 +144,9 @@ def test_refresh_after_add_move_delete_and_repeated_refresh(network):
         )
         ids = refresh()
         assert manager.graph.nodes[ids[wn_id]]["point"].distance(new_mh) < 0.01
+        # Moving a structure also translates the connected reach point and reach.
+        assert manager.graph.nodes[ids[to_id]]["point"].distance(moved_end) < 0.01
+        assert not _snap(tools[1], end).isValid()
         assert not _snap(tools[1], old_mh).isValid()
         _trace(manager, tools[0], start, from_id, expected, False)
         _trace(manager, tools[1], new_mh, wn_id, expected, True)
@@ -156,13 +160,16 @@ def test_refresh_after_add_move_delete_and_repeated_refresh(network):
         ids = refresh()
         assert set(ids) == {from_id, to_id}
         assert not _snap(tools[1], new_mh).isValid()
-        check_base()
+        assert not _snap(tools[1], end).isValid()
+        # Disconnecting/deleting the manhole does not undo the geometry edit.
+        assert manager.graph.nodes[ids[to_id]]["point"].distance(moved_end) < 0.01
+        check_base(moved_end)
 
         for _ in range(5):
             previous = ids
             ids = refresh()
             assert set(previous.values()).isdisjoint(ids.values())
-            check_base()
+            check_base(moved_end)
     finally:
         if mh_id is not None:
             _query(
@@ -204,6 +211,10 @@ def test_scaled_refresh_benchmark(network):
         app.processEvents()
         assert manager.graph.number_of_nodes() == (count + 1) * 2
         assert manager.graph.number_of_edges() == count + 1
+        # Include the whole synthetic network in the canvas extent.
+        canvas = tools[0].canvas
+        canvas.setExtent(QgsRectangle(2599950, 1199950, 2602550, 1202250))
+        app.processEvents()
         point = QgsPointXY(2600000, 1200000)
         refresh_ms, cpu_ms, lookup_ms = [], [], []
         correct = []
