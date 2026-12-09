@@ -1,0 +1,58 @@
+name: Research | Missing network node recovery
+
+on:
+  push:
+    branches: [research/node-not-found-871]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-regression:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Install NetworkX
+        run: docker compose exec -T -u root qgis sh -c 'apt-get update && apt-get install -y --no-install-recommends python3-networkx'
+      - name: RED - #974 baseline
+        run: |
+          set -euo pipefail
+          file=plugin/teksi_wastewater/tools/twwmaptools.py
+          trap 'git restore -- "$file"' EXIT
+          git show bf2e4a9dfe53212498f44e51df7d34fec87e25ea:"$file" > "$file"
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run -a python3 -B -m pytest /usr/src/plugin/tests/qgis/test_node_not_found_871.py -k missing_node -v -c /usr/src/plugin/pytest.ini --junitxml=/tmp/871-red.xml'
+          result=$?
+          set -e
+          test "$result" -eq 1
+          docker compose exec -T qgis python3 -c 'import xml.etree.ElementTree as ET; cases=ET.parse("/tmp/871-red.xml").findall(".//testcase"); assert len(cases)==4, len(cases); assert all(c.find("failure") is not None and "NodeNotFound" in (c.find("failure").text or "") for c in cases), "Expected all four cases to fail specifically with NodeNotFound"'
+      - name: GREEN - #871 candidate
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a python3 -B -m pytest /usr/src/plugin/tests/qgis/test_node_not_found_871.py -v -c /usr/src/plugin/pytest.ini'
+      - name: Initialize database
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Preserve #974 native regression
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a python3 -B -m pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py -k "not benchmark" -v -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
