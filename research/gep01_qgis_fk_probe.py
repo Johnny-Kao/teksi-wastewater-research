@@ -79,13 +79,14 @@ def probe(mode):
         formatter = QgsApplication.fieldFormatterRegistry().fieldFormatter(setup.type())
         config = setup.config()
         log("FORMATTER_START", layer.fields()[field_idx].name())
-        cache = formatter.createCache(layer, field_idx, config)
+        # RelationReference's C++ cache is not convertible through SIP.
+        # The formatter accepts an invalid QVariant and resolves without a cache.
         for feature in layer.getFeatures():
-            log("FORMATTED", feature["obj_id"], formatter.representValue(layer, field_idx, config, cache, feature[field_idx]))
+            log("FORMATTED", feature["obj_id"], formatter.representValue(layer, field_idx, config, None, feature[field_idx]))
         log("FORMATTER_DONE", layer.fields()[field_idx].name())
     context = QgsAttributeEditorContext()
     context.setMapCanvas(canvas)
-    context.setMessageBar(message_bar)
+    context.setMainMessageBar(message_bar)
     view = QgsDualView()
     log("DUAL_VIEW_INIT")
     view.init(layer, canvas, QgsFeatureRequest(), context)

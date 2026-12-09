@@ -74,6 +74,11 @@ jobs:
           probe imported original
           sql 'UPDATE tww_od.log_card SET fk_next_special_building = NULL'
           probe all-null original
+          if ! grep -q $'^all-null\t0\tyes$' "$summary"; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+            echo 'Normal control failed; skipping remaining comparisons.'
+            exit 1
+          fi
           sql "UPDATE tww_od.log_card SET fk_next_special_building = 'ch080qwzSK000001' WHERE obj_id IN ('ch080qwzSK000002','ch080qwzSK000003','ch080qwzSK000004')"
           probe acyclic original
           sql "UPDATE tww_od.log_card SET fk_next_special_building = obj_id WHERE obj_id = 'ch080qwzSK000001'"
