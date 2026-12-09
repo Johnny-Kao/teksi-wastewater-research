@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 from qgis.core import QgsPointXY
 from qgis.PyQt.QtCore import QPoint
-from qgis.PyQt.QtGui import QAction
-from qgis.PyQt.QtWidgets import QApplication
+from qgis.PyQt.QtWidgets import QAction, QApplication
 from teksi_wastewater.teksi_wastewater_plugin import TeksiWastewaterPlugin
 
 from .test_topology_refresh_974 import reach  # noqa: F401
