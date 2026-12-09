@@ -90,20 +90,20 @@ BEGIN
   FOREACH scenario IN ARRAY ARRAY['qgis_main','parent_main','child_main','non_main','three_nodes','last_node','batch_delete','whole_structure','intentional_clear'] LOOP
     INSERT INTO tww_app.vw_tww_wastewater_structure
       (identifier, ws_type, situation3d_geometry, wn_bottom_level, co_level)
-    VALUES ('R250_'||scenario,'manhole',ST_SetSRID(ST_MakePoint(2600000,1200000),2056),400,405)
+    VALUES ('R250_'||left(scenario,14),'manhole',ST_SetSRID(ST_MakePoint(2600000,1200000),2056),400,405)
     RETURNING obj_id, wn_obj_id INTO sid,a;
     IF sid IS NULL OR a IS NULL THEN RAISE EXCEPTION 'Fixture did not create structure and node: %',scenario; END IF;
     b := NULL; c := NULL;
     IF scenario <> 'last_node' THEN
       INSERT INTO tww_app.vw_tww_wastewater_node
         (identifier,fk_wastewater_structure,situation3d_geometry,bottom_level)
-      VALUES ('R250_B_'||scenario,sid,ST_SetSRID(ST_MakePoint(2600001,1200001,401),2056),401)
+      VALUES ('R250_B_'||left(scenario,12),sid,ST_SetSRID(ST_MakePoint(2600001,1200001,401),2056),401)
       RETURNING obj_id INTO b;
     END IF;
     IF scenario IN ('three_nodes','batch_delete') THEN
       INSERT INTO tww_app.vw_tww_wastewater_node
         (identifier,fk_wastewater_structure,situation3d_geometry,bottom_level)
-      VALUES ('R250_C_'||scenario,sid,ST_SetSRID(ST_MakePoint(2600002,1200002,402),2056),402)
+      VALUES ('R250_C_'||left(scenario,12),sid,ST_SetSRID(ST_MakePoint(2600002,1200002,402),2056),402)
       RETURNING obj_id INTO c;
     END IF;
     SELECT fk_main_wastewater_node INTO actual FROM tww_od.wastewater_structure WHERE obj_id=sid;
