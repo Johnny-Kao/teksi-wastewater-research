@@ -3,13 +3,14 @@
 Exercise the production SQL toolbar callback and actual map-tool click path
 with a native QGIS PostgreSQL provider, without changing network objects.
 """
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from qgis.core import QgsPointXY
+from qgis.core import QgsApplication, QgsPointXY
 from qgis.PyQt.QtCore import QPoint
 from qgis.PyQt.QtWidgets import QAction, QApplication
-from teksi_wastewater.teksi_wastewater_plugin import TeksiWastewaterPlugin
 
 from .test_topology_refresh_974 import reach  # noqa: F401
 from .test_topology_refresh_974_acceptance import network, _assert_consistent  # noqa: F401
@@ -21,6 +22,9 @@ from .test_topology_refresh_974_acceptance import network, _assert_consistent  #
 ])
 def test_sql_button_preserves_existing_network_following(network, warmed):
     app, manager, node, edge, tool_list, reach_id, from_id, to_id = network
+    # Standalone PyQGIS does not add the desktop processing plugin path.
+    sys.path.insert(0, str(Path(QgsApplication.pkgDataPath()) / "python" / "plugins"))
+    from teksi_wastewater.teksi_wastewater_plugin import TeksiWastewaterPlugin
     tools = dict(zip(("downstream", "upstream"), tool_list))
     points = {
         "downstream": QgsPointXY(2600000, 1200000),
