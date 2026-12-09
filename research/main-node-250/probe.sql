@@ -87,7 +87,7 @@ BEGIN
   IF unrelated_node IS NULL THEN RAISE EXCEPTION 'Fixture has no main node'; END IF;
   UPDATE tww_od.wastewater_structure SET fk_main_wastewater_node=NULL WHERE obj_id=unrelated;
 
-  FOREACH scenario IN ARRAY ARRAY['qgis_main','parent_main','child_main','non_main','three_nodes','last_node','batch_delete','whole_structure','intentional_clear'] LOOP
+  FOREACH scenario IN ARRAY ARRAY['qgis_main','parent_main','child_main','non_main','three_nodes','last_node','batch_delete','whole_structure','intentional_clear','delete_all','sequential_main','manual_reassign'] LOOP
     INSERT INTO tww_app.vw_tww_wastewater_structure
       (identifier, ws_type, situation3d_geometry, wn_bottom_level, co_level)
     VALUES ('R250_'||left(scenario,14),'manhole',ST_SetSRID(ST_MakePoint(2600000,1200000),2056),400,405)
@@ -100,7 +100,7 @@ BEGIN
       VALUES ('R250_B_'||left(scenario,12),sid,ST_SetSRID(ST_MakePoint(2600001,1200001,401),2056),401)
       RETURNING obj_id INTO b;
     END IF;
-    IF scenario IN ('three_nodes','batch_delete') THEN
+    IF scenario IN ('three_nodes','batch_delete','sequential_main') THEN
       INSERT INTO tww_app.vw_tww_wastewater_node
         (identifier,fk_wastewater_structure,situation3d_geometry,bottom_level)
       VALUES ('R250_C_'||left(scenario,12),sid,ST_SetSRID(ST_MakePoint(2600002,1200002,402),2056),402)
@@ -141,6 +141,24 @@ BEGIN
         END IF;
         RAISE NOTICE 'PASS % %',variant,scenario;
         CONTINUE;
+      WHEN 'delete_all' THEN
+        DELETE FROM tww_od.wastewater_networkelement WHERE obj_id IN (a,b);
+        expected := NULL;
+        IF EXISTS(SELECT 1 FROM tww_od.wastewater_node WHERE obj_id IN (a,b)) THEN
+          RAISE EXCEPTION 'Batch delete left nodes';
+        END IF;
+      WHEN 'sequential_main' THEN
+        DELETE FROM tww_app.vw_tww_wastewater_node WHERE obj_id=a;
+        SELECT fk_main_wastewater_node INTO actual FROM tww_od.wastewater_structure WHERE obj_id=sid;
+        IF variant='candidate' AND actual IS DISTINCT FROM LEAST(b,c) THEN
+          RAISE EXCEPTION 'First sequential delete selected % rather than %',actual,LEAST(b,c);
+        END IF;
+        DELETE FROM tww_app.vw_tww_wastewater_node WHERE obj_id=LEAST(b,c);
+        expected := GREATEST(b,c);
+      WHEN 'manual_reassign' THEN
+        UPDATE tww_od.wastewater_structure SET fk_main_wastewater_node=b WHERE obj_id=sid;
+        DELETE FROM tww_app.vw_tww_wastewater_node WHERE obj_id=a;
+        expected := b;
       WHEN 'intentional_clear' THEN
         UPDATE tww_od.wastewater_structure SET fk_main_wastewater_node=NULL WHERE obj_id=sid;
         expected := NULL;
@@ -151,7 +169,7 @@ BEGIN
        AND EXISTS(SELECT 1 FROM tww_od.wastewater_node WHERE obj_id=a) THEN
       RAISE EXCEPTION 'Deleted node A still present in %',scenario;
     END IF;
-    IF variant='baseline' AND scenario IN ('qgis_main','parent_main','child_main','three_nodes','batch_delete') THEN
+    IF variant='baseline' AND scenario IN ('qgis_main','parent_main','child_main','three_nodes','batch_delete','sequential_main') THEN
       IF actual IS NOT NULL OR expected IS NULL THEN
         RAISE EXCEPTION 'Baseline differs from hypothesized defect in %: actual %, correct %',scenario,actual,expected;
       END IF;
@@ -161,6 +179,13 @@ BEGIN
         RAISE EXCEPTION 'FAIL % % actual %, expected %',variant,scenario,actual,expected;
       END IF;
       RAISE NOTICE 'PASS % %: main=%',variant,scenario,actual;
+    END IF;
+    IF expected IS NOT NULL AND variant='candidate' AND NOT EXISTS (
+      SELECT 1 FROM tww_od.wastewater_node wn
+      JOIN tww_od.wastewater_networkelement ne ON ne.obj_id=wn.obj_id
+      WHERE wn.obj_id=actual AND ne.fk_wastewater_structure=sid
+    ) THEN
+      RAISE EXCEPTION 'Selected main does not belong to surviving structure in %',scenario;
     END IF;
     IF scenario='qgis_main' THEN
       IF NOT EXISTS(SELECT 1 FROM event_trace WHERE node_id=a AND stage='wastewater_networkelement:BEFORE:DELETE' AND parent_present)
