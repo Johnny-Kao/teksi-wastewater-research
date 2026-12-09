@@ -1,0 +1,53 @@
+name: Research | Topology refresh #974
+
+on:
+  push:
+    branches:
+      - research/topology-refresh-974
+    paths:
+      - 'plugin/**'
+      - 'datamodel/**'
+      - '.github/workflows/research-topology-refresh-974.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-qgis:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Wait for database
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do
+              sleep 2
+            done
+          '
+      - name: Initialize database
+        run: |
+          docker compose exec -T db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec -T db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run --rm pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+      - name: Native RED or GREEN
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py -v -s -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        run: docker compose logs db
