@@ -1,0 +1,42 @@
+name: "GC #250 — native main-node deletion research"
+on:
+  push:
+    branches: [research/main-node-reselection-250]
+    paths:
+      - 'research/main-node-250/**'
+      - '.github/workflows/research-main-node-250.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  postgres-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          persist-credentials: false
+      - name: Install official database model
+        working-directory: upstream
+        run: |
+          docker compose up -d db
+          timeout 120 bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: RED and trace on unchanged upstream
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -v variant=baseline < ../research/main-node-250/probe.sql
+      - name: Install scoped candidate C
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 < ../research/main-node-250/candidate-c.sql
+      - name: GREEN and regression checks
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -v variant=candidate < ../research/main-node-250/probe.sql
+      - name: Database diagnostics
+        if: failure()
+        working-directory: upstream
+        run: docker compose logs db
