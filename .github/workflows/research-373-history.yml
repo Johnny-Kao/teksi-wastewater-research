@@ -1,0 +1,77 @@
+name: Research | 373 historical reports
+
+on:
+  push:
+    branches: [research/373-after-974]
+    paths:
+      - '.github/workflows/research-373-history.yml'
+      - 'plugin/tests/qgis/test_topology_refresh_373_history.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-regression:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, fixed]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Select original or fixed implementation
+        if: matrix.variant == 'baseline'
+        run: git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:plugin/teksi_wastewater/tools/twwnetwork.py > plugin/teksi_wastewater/tools/twwnetwork.py
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Install graph dependency
+        run: docker compose exec -T -u root qgis sh -c 'apt-get update && apt-get install -y --no-install-recommends python3-networkx'
+      - name: Initialize database
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run historical geometry and deletion regression
+        timeout-minutes: 5
+        run: |
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_373_history.py -v -s -c /usr/src/plugin/pytest.ini --junitxml=/tmp/373-history.xml'
+          rc=$?
+          set -e
+          docker compose exec -T qgis cat /tmp/373-history.xml > 373-history.xml
+          python3 - "${{ matrix.variant }}" "$rc" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("373-history.xml").findall(".//testcase")
+          assert len(cases) == 3, [(c.get("name"), c.attrib) for c in cases]
+          for c in cases:
+              status = next((k for k in ("error", "failure", "skipped") if c.find(k) is not None), "pass")
+              print(c.get("name"), status.upper())
+          assert not any(c.find("error") is not None or c.find("skipped") is not None for c in cases)
+          if sys.argv[1] == "fixed":
+              assert int(sys.argv[2]) == 0, "Historical cases still need investigation"
+          else:
+              assert int(sys.argv[2]) in (0, 1), "Baseline must finish all test cases"
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 373-history-${{ matrix.variant }}
+          path: 373-history.xml
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
