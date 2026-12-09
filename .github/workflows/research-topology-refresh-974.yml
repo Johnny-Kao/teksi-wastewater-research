@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-depth: 10
       - run: cp .env.example .env
       - run: sudo ./plugin/scripts/download-interlis-libs.sh
       - run: docker compose --profile qgis up --build -d
@@ -49,9 +50,117 @@ jobs:
           docker compose exec -T db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
           docker compose exec -T db sh -c "createdb -U postgres ${DB_NAME}"
           docker compose run --rm pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
-      - name: Native RED or GREEN
+      - name: Native regression and edit lifecycle
         run: |
-          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py -v -s -c /usr/src/plugin/pytest.ini'
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py -v -s -c /usr/src/plugin/pytest.ini -k "not benchmark"'
+      - name: Benchmark baseline and fixed (same runner)
+        if: matrix.qgis_version == 'stable-noble'
+        run: |
+          git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:plugin/teksi_wastewater/tools/twwnetwork.py > plugin/tests/qgis/_topology_baseline.py
+          for mode in baseline fixed; do
+            docker compose exec -T -e TWW_974_BENCHMARK="$mode" qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py::test_scaled_refresh_benchmark -v -s -c /usr/src/plugin/pytest.ini'
+          done
+          rm plugin/tests/qgis/_topology_baseline.py
+      - name: Reset database for upstream regression
+        if: ${{ !cancelled() }}
+        id: reset-full
+        run: |
+          docker compose exec -T db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec -T db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run --rm pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+      - name: Upstream QGIS suite (except DSS)
+        if: ${{ !cancelled() && steps.reset-full.outcome == 'success' }}
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis -k "not test_dss_dataset_import_export and not topology_refresh_974" -v -c /usr/src/plugin/pytest.ini'
+      - name: Reset database for DSS
+        if: ${{ !cancelled() && steps.reset-full.outcome == 'success' }}
+        id: reset-dss
+        run: |
+          docker compose exec -T db sh -c "dropdb -U postgres --if-exists ${DB_NAME}"
+          docker compose exec -T db sh -c "createdb -U postgres ${DB_NAME}"
+          docker compose run --rm pum -p ${PGSERVICE} -d datamodel install -p SRID 2056
+      - name: Upstream DSS test
+        if: ${{ !cancelled() && steps.reset-dss.outcome == 'success' }}
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini'
       - name: Database logs
         if: always()
         run: docker compose logs db
+
+  upstream-cli:
+    runs-on: ubuntu-24.04
+    env:
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: cp .env.example .env
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: |
+          pip install pytest
+          pip install -r plugin/teksi_wastewater/requirements.txt
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose up db qgis -d
+      - run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db createdb -U postgres ${DB_NAME}
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Upstream non-QGIS suite
+        run: pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+      - if: always()
+        run: docker compose logs db
+
+  upstream-datamodel:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - modification_agxx: false
+            webgis: false
+            srid: 2056
+          - modification_agxx: true
+            webgis: false
+            srid: 2056
+          - modification_agxx: false
+            webgis: true
+            srid: 2056
+          - modification_agxx: false
+            webgis: false
+            srid: 21781
+    env:
+      DEMO_DATA: Aletsch
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      RUN_TESTS: True
+    steps:
+      - uses: actions/checkout@v7
+      - name: Initialize container
+        run: |
+          docker compose up --build -d
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db createdb -U postgres ${DB_NAME}
+          docker compose run --rm pum -vvv -p ${PGSERVICE} -d datamodel install \
+            -p modification_agxx ${{ matrix.modification_agxx }} \
+            -p webgis ${{ matrix.webgis }} \
+            -p SRID ${{ matrix.srid }}
+      - name: Upstream datamodel suite
+        if: matrix.srid == 2056
+        run: docker compose run --rm --entrypoint pytest pum datamodel
+      - if: failure()
+        run: docker compose logs db pum
+
+  upstream-static:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./datamodel/test/static_tests.sh
