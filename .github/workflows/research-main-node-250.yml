@@ -36,6 +36,15 @@ jobs:
       - name: GREEN and regression checks
         working-directory: upstream
         run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -v variant=candidate < ../research/main-node-250/probe.sql
+      - name: Candidate C transaction undo and commit
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -v variant=C < ../research/main-node-250/transaction-probe.sql
+      - name: Install isolated candidate A (preserve OLD parent key)
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 < ../research/main-node-250/candidate-a.sql
+      - name: Candidate A transaction undo and entry-point coverage
+        working-directory: upstream
+        run: docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -v variant=A < ../research/main-node-250/transaction-probe.sql
       - name: Database diagnostics
         if: failure()
         working-directory: upstream
