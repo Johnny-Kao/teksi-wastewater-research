@@ -92,7 +92,7 @@ def phase(label, local=False, selected=None, modeldir="/usr/src/.research-models
         for p in OUTPUT.iterdir():
             if p.is_file():
                 p.unlink()
-    env = dict(os.environ, PYTHONPATH=str(ROOT), ILI_CACHE="/usr/src/.research-cache" if not local else "/usr/src/.research-offline-cache", TWW_RESEARCH_MODELDIR=modeldir if local else "")
+    env = dict(os.environ, PYTHONPATH=str(ROOT), ILI_CACHE="/usr/src/.research-cache" if not local else "/usr/src/.research-offline-cache-"+label, TWW_RESEARCH_MODELDIR=modeldir if local else "")
     before = counters()
     old = cache_inventory()
     started = time.monotonic()
@@ -125,62 +125,40 @@ for url,sha in manifest:
     fetches.append({"url":url,"sha256":sha,"ok":ok,"bytes":path.stat().st_size if path.exists() else None,"seconds":round(time.monotonic()-start,3)})
     print("PINNED_FETCH",json.dumps(fetches[-1]),flush=True)
 results["prefetch"]=fetches
+# Direct official-source pins FIRST, before successful remote resolution.
+assert len(manifest)==6
+assert not cache_inventory()
+if not all(x["ok"] for x in fetches):
+    (E/"results.json").write_text(json.dumps(results,indent=2))
+    raise SystemExit("Pinned source setup failed; offline test not executed")
+networks=json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]
+assert len(networks)==1, networks
+original=next(iter(networks))
+isolated="interlis-research-offline"
+docker("network","create","--internal",isolated)
+docker("network","connect","--alias","db",isolated,db)
+docker("network","connect",isolated,qgis)
+try:
+    docker("network","disconnect",original,qgis)
+    current=json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]
+    assert list(current)==[isolated] and json.loads(docker("network","inspect",isolated))[0]["Internal"]
+    assert not (ROOT/".research-offline-cache-C-direct-six").exists()
+    results["offline_network_verified"]=True
+    c=phase("C-direct-six",local=True)
+finally:
+    docker("network","connect",original,qgis)
+    docker("network","disconnect",isolated,qgis)
+    docker("network","disconnect",isolated,db)
+    docker("network","rm",isolated)
 a=phase("A-remote-cold")
 inventory=cache_inventory()
 print("NATIVE_CACHE_INVENTORY",json.dumps([x for x in inventory if x["path"].endswith(".ili")]),flush=True)
-actual = ROOT / ".research-native-models"
-actual.mkdir(exist_ok=True)
-seen=set()
-for x in inventory:
-    if not x["path"].endswith(".ili") or x["sha256"] in seen:
-        continue
-    seen.add(x["sha256"])
-    source=CACHE/x["path"]
-    shutil.copyfile(source,actual/(x["sha256"][:12]+"-"+source.name))
-print("NATIVE_LOCAL_FILES",len(seen),flush=True)
 expected={sha for _,sha in manifest}
 observed={x["sha256"] for x in inventory if x["path"].endswith(".ili")}
-results["remote_cached_pin_matches"]={"matched":len(expected & observed),"expected":len(expected),"cached_ili_files":len([x for x in inventory if x["path"].endswith(".ili")])}
-# Actual offline model resolution: isolated internal Docker network connects
-# QGIS to PostgreSQL only; host-side pytest and PUM still use original network.
-if a["exit"] == 0:
-    networks=json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]
-    assert len(networks)==1, networks
-    original=next(iter(networks))
-    isolated="interlis-research-offline"
-    docker("network","create","--internal",isolated)
-    docker("network","connect","--alias","db",isolated,db)
-    docker("network","connect",isolated,qgis)
-    try:
-        docker("network","disconnect",original,qgis)
-        current=json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]
-        internal=json.loads(docker("network","inspect",isolated))[0]["Internal"]
-        assert list(current)==[isolated] and internal
-        results["offline_network_verified"]=True
-        if all(x["ok"] for x in fetches):
-            c=phase("C-seven-model-diagnostic",local=True,selected="test_import_orgs")
-        else:
-            results["C-seven-model-diagnostic"]={"not_executed":"Pinned fetch failed"}
-        b=phase("B-native-cache-offline")
-        c2=phase("C-native-models-offline",local=True,modeldir="/usr/src/.research-native-models")
-    finally:
-        if original not in json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]:
-            docker("network","connect",original,qgis)
-        docker("network","disconnect",isolated,qgis)
-        docker("network","disconnect",isolated,db)
-        docker("network","rm",isolated)
-else:
-    results["C-seven-model-diagnostic"]={"not_executed":"Pinned source download or SHA-256 verification failed"}
-for label in ["B-native-cache-offline","C-native-models-offline"]:
-    v=results.get(label,{})
-    if a["exit"]==0 and v.get("exit")==0:
-        ap={k:x.get("data_sha256") for k,x in a["export_payloads"].items()}
-        bp={k:x.get("data_sha256") for k,x in v["export_payloads"].items()}
-        v["matches_A_canonical_data"]=bool(ap) and ap==bp and all(ap.values())
-    else:
-        v["matches_A_canonical_data"]=None
+results["remote_cached_pin_matches"]={"matched":len(expected & observed),"expected":len(expected),"unique_cached_ili":len(observed)}
+ap={k:x.get("data_sha256") for k,x in a["export_payloads"].items()}
+cp={k:x.get("data_sha256") for k,x in c["export_payloads"].items()}
+c["matches_A_canonical_data"]=a["exit"]==0 and c["exit"]==0 and len(ap)==5 and ap==cp and all(ap.values())
 (E/"results.json").write_text(json.dumps(results,indent=2))
 print("ABC_RESULTS",json.dumps(results),flush=True)
-# A failure is evidence, not a reason to suppress B/C; flag incomplete or
-# unsuccessful phases in the final job result, preserving logs.
-raise SystemExit(0 if all(results[k].get("exit")==0 for k in ["A-remote-cold","B-native-cache-offline","C-native-models-offline"]) else 1)
+raise SystemExit(0 if c["matches_A_canonical_data"] and expected==observed else 1)
