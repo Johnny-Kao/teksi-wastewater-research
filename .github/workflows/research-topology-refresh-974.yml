@@ -33,6 +33,10 @@ jobs:
       - run: cp .env.example .env
       - run: sudo ./plugin/scripts/download-interlis-libs.sh
       - run: docker compose --profile qgis up --build -d
+      - name: Install graph test dependency
+        run: |
+          docker compose exec -T -u root qgis sh -c 'apt-get update && apt-get install -y --no-install-recommends python3-networkx'
+          docker compose exec -T qgis python3 -c 'import networkx; print(networkx.__version__)'
       - name: Wait for database
         run: |
           timeout 120s bash -c '
