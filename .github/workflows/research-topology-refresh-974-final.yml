@@ -1,0 +1,116 @@
+name: Research | Topology refresh final isolation
+
+on:
+  push:
+    branches: [research/topology-refresh-974]
+    paths:
+      - '.github/workflows/research-topology-refresh-974-final.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-benchmark:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 10
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Prepare identical QGIS image and DB service
+        run: |
+          docker compose build qgis
+          docker compose up -d db
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:plugin/teksi_wastewater/tools/twwnetwork.py > plugin/tests/qgis/_topology_baseline.py
+      - name: Baseline benchmark in fresh container and database
+        timeout-minutes: 8
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose run --rm -T --no-deps -u root -e TWW_974_BENCHMARK=baseline -e PYTHONUNBUFFERED=1 qgis sh -ec '
+            apt-get update && apt-get install -y --no-install-recommends python3-networkx
+            echo "Starting baseline QGIS process"
+            timeout -k 15s 300s xvfb-run -a python3 -X faulthandler -m pytest -o faulthandler_timeout=90 /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py::test_scaled_refresh_benchmark -v -s -c /usr/src/plugin/pytest.ini
+          '
+      - name: Fixed benchmark in fresh container and database
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose run --rm -T --no-deps -u root -e TWW_974_BENCHMARK=fixed -e PYTHONUNBUFFERED=1 qgis sh -ec '
+            apt-get update && apt-get install -y --no-install-recommends python3-networkx
+            echo "Starting fixed QGIS process"
+            timeout -k 15s 300s xvfb-run -a python3 -X faulthandler -m pytest -o faulthandler_timeout=90 /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py::test_scaled_refresh_benchmark -v -s -c /usr/src/plugin/pytest.ini
+          '
+      - name: Diagnostic database logs
+        if: always()
+        run: |
+          docker compose ps -a
+          docker compose exec -T db psql -U postgres -d postgres -c "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by FROM pg_stat_activity WHERE datname = 'tww';" || true
+          docker compose logs --tail=100 db
+
+  stable-final-regression:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Install graph dependency
+        run: docker compose exec -T -u root qgis sh -c 'apt-get update && apt-get install -y --no-install-recommends python3-networkx'
+      - name: Initialize database
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native lifecycle regression
+        timeout-minutes: 3
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py -v -s -c /usr/src/plugin/pytest.ini -k "not benchmark"'
+      - name: Reset database for upstream QGIS tests
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Upstream QGIS suite (except DSS)
+        timeout-minutes: 3
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis -k "not test_dss_dataset_import_export and not topology_refresh_974" -v -c /usr/src/plugin/pytest.ini'
+      - name: Reset database for DSS
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Upstream DSS test
+        timeout-minutes: 6
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
