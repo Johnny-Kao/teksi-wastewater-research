@@ -47,6 +47,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: interlis-model-resolution-evidence
-          path: upstream/.research-evidence/
-          if-no-files-found: warn
+          path: upstream/research-evidence/
+          if-no-files-found: error
           retention-days: 7
