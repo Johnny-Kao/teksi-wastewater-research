@@ -79,6 +79,11 @@ DECLARE
   expected text;
   unrelated text;
   unrelated_node text;
+  before_nodes jsonb;
+  before_record jsonb;
+  after_record jsonb;
+  survivor text;
+  removed text[];
 BEGIN
   INSERT INTO tww_app.vw_tww_wastewater_structure
     (identifier, ws_type, situation3d_geometry, wn_bottom_level, co_level)
@@ -111,6 +116,20 @@ BEGIN
     IF b IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tww_od.wastewater_networkelement WHERE obj_id=b AND fk_wastewater_structure=sid) THEN
       RAISE EXCEPTION 'Fixture node B not associated with structure';
     END IF;
+    -- Capture all persisted node and networkelement attributes before deletion.
+    SELECT jsonb_object_agg(wn.obj_id, jsonb_build_object('node',to_jsonb(wn),'networkelement',to_jsonb(ne)))
+    INTO before_nodes
+    FROM tww_od.wastewater_node wn
+    JOIN tww_od.wastewater_networkelement ne ON ne.obj_id=wn.obj_id
+    WHERE wn.obj_id IN (a,b,c);
+    removed := CASE scenario
+      WHEN 'non_main' THEN ARRAY[b]
+      WHEN 'intentional_clear' THEN ARRAY[]::text[]
+      WHEN 'delete_all' THEN ARRAY[a,b]
+      WHEN 'batch_delete' THEN ARRAY[a,b]
+      WHEN 'sequential_main' THEN ARRAY[a,LEAST(b,c)]
+      ELSE ARRAY[a]
+    END;
     CASE scenario
       WHEN 'qgis_main' THEN
         DELETE FROM tww_app.vw_tww_wastewater_node WHERE obj_id=a;
@@ -187,6 +206,34 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'Selected main does not belong to surviving structure in %',scenario;
     END IF;
+    -- Verify every expected survivor, not only the promoted main.
+    FOREACH survivor IN ARRAY ARRAY[a,b,c] LOOP
+      IF survivor IS NULL OR survivor = ANY(removed) THEN CONTINUE; END IF;
+      before_record := before_nodes->survivor;
+      SELECT jsonb_build_object('node',to_jsonb(wn),'networkelement',to_jsonb(ne))
+      INTO after_record
+      FROM tww_od.wastewater_node wn
+      JOIN tww_od.wastewater_networkelement ne ON ne.obj_id=wn.obj_id
+      WHERE wn.obj_id=survivor;
+      IF before_record IS NULL OR after_record IS DISTINCT FROM before_record THEN
+        RAISE EXCEPTION 'Attribute integrity failure % % node % before % after %',
+          variant,scenario,survivor,before_record,after_record;
+      END IF;
+    END LOOP;
+    -- The structure view must display the replacement node's real values
+    -- and its position, rather than those of the deleted main or cover.
+    IF actual IS NOT NULL AND NOT EXISTS (
+      SELECT 1
+      FROM tww_app.vw_tww_wastewater_structure v
+      JOIN tww_od.wastewater_node wn ON wn.obj_id=actual
+      WHERE v.obj_id=sid
+        AND v.wn_obj_id=actual
+        AND v.wn_bottom_level IS NOT DISTINCT FROM wn.bottom_level
+        AND ST_Equals(v.situation3d_geometry,ST_Force2D(wn.situation3d_geometry))
+    ) THEN
+      RAISE EXCEPTION 'Structure view projection mismatch % %',variant,scenario;
+    END IF;
+    RAISE NOTICE 'PASS attribute integrity % %',variant,scenario;
     IF scenario='qgis_main' THEN
       IF NOT EXISTS(SELECT 1 FROM event_trace WHERE node_id=a AND stage='wastewater_networkelement:BEFORE:DELETE' AND parent_present)
          OR NOT EXISTS(SELECT 1 FROM event_trace WHERE node_id=a AND stage='wastewater_node:AFTER:DELETE' AND NOT parent_present) THEN
