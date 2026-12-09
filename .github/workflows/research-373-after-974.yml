@@ -1,0 +1,92 @@
+name: Research | 373 after 974
+
+on:
+  push:
+    branches: [research/373-after-974]
+    paths:
+      - '.github/workflows/research-373-after-974.yml'
+      - 'plugin/tests/qgis/test_topology_refresh_373.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-regression:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, fixed]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Select original or fixed implementation
+        if: matrix.variant == 'baseline'
+        run: git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:plugin/teksi_wastewater/tools/twwnetwork.py > plugin/teksi_wastewater/tools/twwnetwork.py
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Install graph dependency
+        run: docker compose exec -T -u root qgis sh -c 'apt-get update && apt-get install -y --no-install-recommends python3-networkx'
+      - name: Initialize database
+        run: |
+          timeout 120s bash -c '
+            until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done
+          '
+          docker compose exec -T db dropdb -U postgres --if-exists --force tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run exact SQL-button regression
+        timeout-minutes: 4
+        run: |
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_topology_refresh_373.py -v -s -c /usr/src/plugin/pytest.ini --junitxml=/tmp/373-results.xml'
+          rc=$?
+          set -e
+          docker compose exec -T qgis cat /tmp/373-results.xml > 373-results.xml
+          if [ "${{ matrix.variant }}" = fixed ]; then
+            test "$rc" -eq 0
+          else
+            test "$rc" -eq 1
+          fi
+          python3 - "${{ matrix.variant }}" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("373-results.xml").findall(".//testcase")
+          assert len(cases) == 4, [(c.get("name"), c.attrib) for c in cases]
+          assert not any(c.find("error") is not None or c.find("skipped") is not None for c in cases)
+          failures = [c for c in cases if c.find("failure") is not None]
+          for c in cases:
+              print(c.get("name"), "FAIL" if c in failures else "PASS")
+          if sys.argv[1] == "fixed":
+              assert not failures
+          else:
+              assert failures, "Original implementation must reproduce a failure"
+              for c in failures:
+                  f = c.find("failure")
+                  detail = (f.get("message") or "") + (f.text or "")
+                  assert any(s in detail for s in (
+                      "NodeNotFound",
+                      "assert len(received[direction]) == 1",
+                      "assert {f[\"obj_id\"]: f.id()",
+                      "assert {f.id() for f in edge.getFeatures()}",
+                      "assert manager.vertexIds == database_nodes",
+                  )), detail
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 373-${{ matrix.variant }}-results
+          path: 373-results.xml
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
