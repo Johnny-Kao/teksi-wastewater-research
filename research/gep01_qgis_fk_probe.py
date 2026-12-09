@@ -1,14 +1,15 @@
 """Research-only GUI probe. Run in the upstream QGIS Docker test environment."""
-import os
+import faulthandler
 import sys
 import time
 from pathlib import Path
 
 from qgis.PyQt.QtCore import Qt
 from qgis.core import QgsApplication, QgsEditorWidgetSetup, QgsFeatureRequest, QgsProject, Qgis
-from qgis.gui import QgsDualView, QgsMapCanvas
+from qgis.gui import QgsAttributeEditorContext, QgsDualView, QgsGui, QgsMapCanvas, QgsMessageBar
 from qgis.testing import start_app
 
+faulthandler.enable()
 APP = start_app()
 ROOT = Path("/usr/src")
 CARD = "ch080qwzSK000001"
@@ -44,6 +45,13 @@ def import_data():
 
 def probe(mode):
     project = QgsProject.instance()
+    canvas = QgsMapCanvas()
+    message_bar = QgsMessageBar()
+    registry = QgsGui.editorWidgetRegistry()
+    if not registry.factories():
+        registry.initEditors(canvas, message_bar)
+    assert registry.factory("RelationReference") is not None
+    log("GUI_REGISTRY_READY", len(registry.factories()))
     log("VERSION", Qgis.QGIS_VERSION, "MODE", mode)
     assert project.read(str(ROOT / "project/teksi_wastewater.qgs"))
     layers = project.mapLayersByName("vw_tww_log_card")
@@ -64,11 +72,23 @@ def probe(mode):
     elif mode == "both-text":
         for i in (idx, main_idx):
             layer.setEditorWidgetSetup(i, QgsEditorWidgetSetup("TextEdit", {}))
-    canvas = QgsMapCanvas()
     canvas.setLayers([layer])
+    # Separately exercise the actual field formatter before constructing the view.
+    for field_idx in (idx, main_idx):
+        setup = layer.editorWidgetSetup(field_idx)
+        formatter = QgsApplication.fieldFormatterRegistry().fieldFormatter(setup.type())
+        config = setup.config()
+        log("FORMATTER_START", layer.fields()[field_idx].name())
+        cache = formatter.createCache(layer, field_idx, config)
+        for feature in layer.getFeatures():
+            log("FORMATTED", feature["obj_id"], formatter.representValue(layer, field_idx, config, cache, feature[field_idx]))
+        log("FORMATTER_DONE", layer.fields()[field_idx].name())
+    context = QgsAttributeEditorContext()
+    context.setMapCanvas(canvas)
+    context.setMessageBar(message_bar)
     view = QgsDualView()
     log("DUAL_VIEW_INIT")
-    view.init(layer, canvas, QgsFeatureRequest())
+    view.init(layer, canvas, QgsFeatureRequest(), context)
     log("DUAL_VIEW_INIT_DONE")
     view.resize(1200, 700)
     view.show()
