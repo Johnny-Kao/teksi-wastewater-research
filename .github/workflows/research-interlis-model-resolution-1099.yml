@@ -1,4 +1,4 @@
-name: "GC #1099 — INTERLIS remote/cache/offline comparison"
+name: "GC #1099 — pinned fixtures final validation"
 on:
   push:
     branches: [research/interlis-model-resolution-1099]
@@ -9,6 +9,28 @@ on:
 permissions:
   contents: read
 jobs:
+  fixture-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Cache and update failure-mode contract
+        working-directory: research/interlis-model-resolution-1099
+        run: python -m unittest -v test_model_fixtures
+  live-update-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compare official indexes and file hashes
+        working-directory: research/interlis-model-resolution-1099
+        run: python model_fixtures.py models.lock.json --check
   native-cli-abc:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -35,7 +57,7 @@ jobs:
           timeout 120 bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm -T pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Native A/B/C experiment
+      - name: Native pinned fixture offline acceptance
         working-directory: upstream
         run: python ../research/interlis-model-resolution-1099/experiment.py
       - name: Database and container diagnostics

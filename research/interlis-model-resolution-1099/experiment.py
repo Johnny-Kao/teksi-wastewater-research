@@ -17,7 +17,9 @@ CACHE.mkdir(exist_ok=True)
 MODELS = ROOT / ".research-models"
 MODELS.mkdir(exist_ok=True)
 OUTPUT = ROOT / "plugin/tests/no_qgis/output"
-manifest = json.loads((Path(__file__).parent / "models.json").read_text())
+from model_fixtures import prepare
+lock = json.loads((Path(__file__).parent / "models.lock.json").read_text())
+manifest = [(row["repository"] + row["file"], row["sha256"]) for row in lock]
 results = {}
 
 def call(args, **kwargs):
@@ -135,22 +137,17 @@ def phase(label, local=False, selected=None, modeldir="/usr/src/.research-models
 probe()
 # Pin all model bytes before offline test; do not publish file contents.
 # This HTTP fetch does not touch the native Java cache.
-fetches=[]
-for url,sha in manifest:
-    filename=url.rsplit("/",1)[-1]
-    path=MODELS/filename
-    start=time.monotonic()
-    p=call(["curl","-fsSL","--retry","2","--retry-delay","2","--max-time","25","-o",str(path),url],capture_output=True)
-    ok=p.returncode==0 and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==sha
-    fetches.append({"url":url,"sha256":sha,"ok":ok,"bytes":path.stat().st_size if path.exists() else None,"seconds":round(time.monotonic()-start,3)})
-    print("PINNED_FETCH",json.dumps(fetches[-1]),flush=True)
-results["prefetch"]=fetches
-# Direct official-source pins FIRST, before successful remote resolution.
-assert len(manifest)==6
 assert not cache_inventory()
-if not all(x["ok"] for x in fetches):
-    (E/"results.json").write_text(json.dumps(results,indent=2))
-    raise SystemExit("Pinned source setup failed; offline test not executed")
+assert not list(MODELS.iterdir())
+started = time.monotonic()
+results["cold_model_setup"] = prepare(lock, MODELS)
+results["cold_model_setup_seconds"] = round(time.monotonic()-started,3)
+assert results["cold_model_setup"] == {"hits":0,"downloads":6}
+def no_network(url):
+    raise AssertionError("Warm fixture unexpectedly required network: "+url)
+results["warm_model_setup"] = prepare(lock, MODELS, no_network)
+assert results["warm_model_setup"] == {"hits":6,"downloads":0}
+print("FIXTURE_SETUP",json.dumps(results),flush=True)
 networks=json.loads(docker("inspect",qgis))[0]["NetworkSettings"]["Networks"]
 assert len(networks)==1, networks
 original=next(iter(networks))
@@ -170,15 +167,10 @@ finally:
     docker("network","disconnect",isolated,qgis)
     docker("network","disconnect",isolated,db)
     docker("network","rm",isolated)
-a=phase("A-remote-cold")
-inventory=cache_inventory()
-print("NATIVE_CACHE_INVENTORY",json.dumps([x for x in inventory if x["path"].endswith(".ili")]),flush=True)
-expected={sha for _,sha in manifest}
-observed={x["sha256"] for x in inventory if x["path"].endswith(".ili")}
-results["remote_cached_pin_matches"]={"matched":len(expected & observed),"expected":len(expected),"unique_cached_ili":len(observed)}
-ap={k:x.get("data_sha256") for k,x in a["export_payloads"].items()}
-cp={k:x.get("data_sha256") for k,x in c["export_payloads"].items()}
-c["matches_A_canonical_data"]=a["exit"]==0 and c["exit"]==0 and len(ap)==5 and ap==cp and all(ap.values())
+# Compare with already verified upstream baseline from GC 48366691060.
+expected = json.loads((Path(__file__).parent / "baseline-export-hashes.json").read_text())
+actual = {k:x.get("data_sha256") for k,x in c["export_payloads"].items()}
+c["matches_verified_baseline"] = c["exit"]==0 and expected==actual
 (E/"results.json").write_text(json.dumps(results,indent=2))
-print("ABC_RESULTS",json.dumps(results),flush=True)
-raise SystemExit(0 if c["matches_A_canonical_data"] and expected==observed else 1)
+print("FINAL_RESULTS",json.dumps(results),flush=True)
+raise SystemExit(0 if c["matches_verified_baseline"] else 1)

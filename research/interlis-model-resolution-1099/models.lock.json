@@ -1,0 +1,74 @@
+[
+  {
+    "name": "Units",
+    "version": "2012-02-20",
+    "repository": "https://models.interlis.ch/",
+    "file": "refhb23/Units-20120220.ili",
+    "sha256": "45a233d3f2a681f2573965fb9ee6a98d279bdadbca94107874a22aa0c733a92d",
+    "md5": "e2a198a0599581673d55bbc2c968a9f8",
+    "dependencies": []
+  },
+  {
+    "name": "Base_LV95",
+    "version": "05.10.2018",
+    "repository": "https://405.sia.ch/models/",
+    "file": "2015/Base_d-20181005.ili",
+    "sha256": "f92558708c6a2ce3a2747918f84d781dbbcf1ef6965d001b4a4cfe6e9cac650d",
+    "md5": "4c2aa4c81277447fd806c48301a908db",
+    "dependencies": [
+      "Units"
+    ]
+  },
+  {
+    "name": "SIA405_Base_Abwasser_1_LV95",
+    "version": "18.10.2023",
+    "repository": "https://vsa.ch/models/",
+    "file": "2020_1/SIA405_Base_Abwasser_1_2_d_LV95-20231018.ili",
+    "sha256": "d368a421e126dd7aba8d4cac27761089469590a4d0fcaed4d47f55241f0a63c6",
+    "md5": "af4d08c86e2ab6e7fc098ac3607d9b44",
+    "dependencies": [
+      "Units",
+      "Base_LV95"
+    ]
+  },
+  {
+    "name": "SIA405_ABWASSER_2020_1_LV95",
+    "version": "29.11.2025",
+    "repository": "https://vsa.ch/models/",
+    "file": "2020_1/SIA405_Abwasser_2020_1_2_d_LV95-20251129.ili",
+    "sha256": "dfb6e30f4ee8764f609dbe4c662103b60fe096681218fa6c16a2b5524dce6cc0",
+    "md5": "1a334b3c94abda461b3668cb056f191c",
+    "dependencies": [
+      "Units",
+      "Base_LV95",
+      "SIA405_Base_Abwasser_1_LV95"
+    ]
+  },
+  {
+    "name": "DSS_2020_1_LV95",
+    "version": "29.11.2025",
+    "repository": "https://vsa.ch/models/",
+    "file": "2020_1/VSA_DSS_2020_1_2_d_LV95-20251129.ili",
+    "sha256": "8d6aab1cd148e93fac741a05613a6c6e8cf23789a5ddbd535c86993a12ab416e",
+    "md5": "65d1ecd6e2d84f2bd227db0cb24a80ae",
+    "dependencies": [
+      "Units",
+      "Base_LV95",
+      "SIA405_Base_Abwasser_1_LV95"
+    ]
+  },
+  {
+    "name": "VSA_KEK_2020_1_LV95",
+    "version": "17.07.2026",
+    "repository": "https://vsa.ch/models/",
+    "file": "2020_1/VSA_KEK_2020_1_2_d_LV95-20260717.ili",
+    "sha256": "46d0c611575613374543b716b362762e87090b3696c5f8f7d251cb3eb0925491",
+    "md5": "3461c28d1062119ac40701215768deaa",
+    "dependencies": [
+      "Units",
+      "Base_LV95",
+      "SIA405_Base_Abwasser_1_LV95",
+      "SIA405_ABWASSER_2020_1_LV95"
+    ]
+  }
+]
