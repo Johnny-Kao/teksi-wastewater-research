@@ -1,6 +1,7 @@
 """Native research regression for minimal DSS dependency validation."""
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 import pytest
 
@@ -8,6 +9,9 @@ from .test_interlis import TestInterlis, TEST_DATASET_DSS, TEST_DATASET_ORGANISA
 from .test_issue745_research import FIELDS, local, objects
 from teksi_wastewater.interlis import config
 from teksi_wastewater.interlis.interlis_importer_exporter import InterlisImporterExporter
+from teksi_wastewater.interlis.interlis_model_mapping.interlis_exporter_to_intermediate_schema import (
+    InterlisExporterToIntermediateSchema,
+)
 from teksi_wastewater.interlis.utils.various import InterlisImporterExporterError
 from teksi_wastewater.utils.database_utils import DatabaseUtils
 
@@ -40,10 +44,23 @@ class TestPartialExportCandidate(TestInterlis):
         def export(label, ids=None):
             request, output = output_paths(label)
             start = perf_counter()
-            io.interlis_export(
-                xtf_file_output=str(request), export_models=[config.MODEL_NAME_DSS],
-                selected_ids=ids, limit_to_selection=ids is not None, user_interaction=False
-            )
+            mapper = InterlisExporterToIntermediateSchema
+            with patch.object(
+                mapper, "_diagnose_export_dependencies", autospec=True,
+                side_effect=mapper._diagnose_export_dependencies,
+            ) as diagnose:
+                try:
+                    io.interlis_export(
+                        xtf_file_output=str(request), export_models=[config.MODEL_NAME_DSS],
+                        selected_ids=ids, limit_to_selection=ids is not None, user_interaction=False
+                    )
+                except InterlisImporterExporterError:
+                    diagnose.assert_called_once()
+                    print("ISSUE745_FAST_PATH_FALLBACK", label, flush=True)
+                    raise
+                else:
+                    diagnose.assert_not_called()
+                    print("ISSUE745_FAST_PATH_NO_DIAGNOSTIC", label, flush=True)
             assert output.is_file(), output
             print("ISSUE745_CANDIDATE_EXPORT", label, perf_counter() - start, flush=True)
             return output

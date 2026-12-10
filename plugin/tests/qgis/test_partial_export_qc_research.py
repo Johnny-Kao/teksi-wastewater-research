@@ -40,7 +40,8 @@ class TestPartialExportQC(TestInterlis):
         mapper = InterlisExporterToIntermediateSchema
         original = mapper._export
         original_check = getattr(mapper, "_check_export_dependencies", None)
-        report = {"mode": "candidate" if original_check else "baseline", "cases": {}}
+        diagnose = getattr(mapper, "_diagnose_export_dependencies", None)
+        report = {"mode": "fast-path" if diagnose else "baseline", "cases": {}}
         timing = {}
 
         def timed_export(exporter):
@@ -49,26 +50,30 @@ class TestPartialExportQC(TestInterlis):
             timing["mapping_seconds"] = perf_counter() - start
 
         def timed_check(exporter):
-            # Compare the existing diagnostic scan to the native database
-            # fast path in the same transaction and same runner. Savepoint
-            # rollback restores deferred constraint mode after each sample.
+            # Compare the actual new production method (including savepoint)
+            # against the previous diagnostic scan in the same transaction.
             connection = exporter.abwasser_session.connection()
-            scan, native = [], []
+            scan, fast = [], []
             for _ in range(5):
                 start = perf_counter()
-                original_check(exporter)
+                diagnose(exporter)
                 scan.append(perf_counter() - start)
                 nested = connection.begin_nested()
-                start = perf_counter()
                 try:
-                    connection.exec_driver_sql("SET CONSTRAINTS ALL IMMEDIATE")
+                    with patch.object(mapper, "_diagnose_export_dependencies", side_effect=AssertionError("Unexpected diagnostic on valid selection")):
+                        start = perf_counter()
+                        original_check(exporter)
+                        fast.append(perf_counter() - start)
                 finally:
                     nested.rollback()
-                native.append(perf_counter() - start)
             timing["validation_samples_seconds"] = scan
-            timing["native_samples_seconds"] = native
+            timing["fast_path_samples_seconds"] = fast
             timing["validation_median_seconds"] = statistics.median(scan)
-            timing["native_median_seconds"] = statistics.median(native)
+            timing["fast_path_median_seconds"] = statistics.median(fast)
+            # Finish through the actual production path without an outer
+            # benchmark savepoint.
+            with patch.object(mapper, "_diagnose_export_dependencies", side_effect=AssertionError("Unexpected diagnostic on valid selection")):
+                original_check(exporter)
 
         for label, ids in (("full", None), ("historical-selection", selection)):
             timing = {}
