@@ -5,6 +5,7 @@ on:
     paths:
       - plugin/tests/qgis/test_issue745_research.py
       - plugin/tests/qgis/test_partial_export_inventory_research.py
+      - plugin/tests/qgis/test_partial_export_candidate_research.py
       - .github/workflows/research-issue745.yml
 permissions:
   contents: read
@@ -37,11 +38,11 @@ jobs:
           docker compose exec -T db dropdb -U postgres --if-exists tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Native grouped dependency inventory
+      - name: Native minimal candidate regression
         run: |
           set -o pipefail
-          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_partial_export_inventory_research.py::TestPartialExportInventory::test_actual_dependency_inventory -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee issue745.log
-          grep -F 'PARTIAL_EXPORT_INVENTORY VERIFIED' issue745.log
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_partial_export_candidate_research.py::TestPartialExportCandidate::test_native_strict_scope -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee issue745.log
+          grep -F 'ISSUE745_CANDIDATE_VERIFIED' issue745.log
       - name: Preserve XTF and log evidence
         if: always()
         uses: actions/upload-artifact@v4
