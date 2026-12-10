@@ -52,7 +52,18 @@ def begin():
     display_fields = ("ss_function", "ma_function", "ii_kind")
     original_expression = layer.displayExpression()
     log("RAW_DISPLAY_INPUTS", [(str(f["obj_id"]), [str(f[n]) for n in display_fields]) for f in layer.getFeatures()])
-    if MODE.startswith("mask-"):
+    if MODE == "nested-lookup":
+        expr = original_expression
+        for name in display_fields:
+            config = layer.editorWidgetSetup(layer.fields().indexFromName(name)).config()
+            dictionary = project.mapLayer(config["Layer"])
+            assert dictionary is not None and dictionary.isValid()
+            token = f'represent_value("{name}")'
+            replacement = f"""if("{name}" IS NULL, NULL, coalesce(attribute(get_feature('{dictionary.id()}', '{config["Key"]}', "{name}"), '{config["Value"]}'), concat('(', "{name}", ')')))"""
+            assert expr.count(token) == 1
+            expr = expr.replace(token, replacement)
+        layer.setDisplayExpression(expr)
+    elif MODE.startswith("mask-"):
         # The mask selects which original formatter calls remain. Every
         # widget, reference, and other part of the expression stays identical.
         mask = MODE.removeprefix("mask-")

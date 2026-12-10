@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
           cp .env.example .env
           sudo ./plugin/scripts/download-interlis-libs.sh
-          cp ../research/research/gep01_qgis_fk_probe.py ../research/research/gep01_qgis_desktop_probe.py plugin/tests/qgis/
+          cp ../research/research/gep01_qgis_fk_probe.py ../research/research/gep01_qgis_desktop_probe.py ../research/research/gep01_pool_probe.py plugin/tests/qgis/
           docker compose --profile qgis up --build -d
       - name: Initialize fresh database
         run: |
@@ -56,7 +56,48 @@ jobs:
       - name: Verify actual QGIS Desktop executable
         run: |
           docker compose exec -T qgis sh -c 'command -v qgis; xvfb-run -a qgis --help 2>&1 | head -100'
+      - name: Install debugger for native stack evidence
+        continue-on-error: true
+        run: docker compose exec -T -u root qgis sh -c 'apt-get update -qq && apt-get install -y -qq gdb'
+      - name: Isolate nested requests under controlled connection pool pressure
+        run: |
+          mkdir -p "$RUNNER_TEMP/fk-results"
+          dir="$RUNNER_TEMP/fk-results"
+          run_pool() {
+            docker compose exec -T qgis sh -c "PYTHONPATH=/usr/src/plugin:/usr/share/qgis/python timeout -k 5s 65s xvfb-run -a python3 -u /usr/src/plugin/tests/qgis/gep01_pool_probe.py $1"
+          }
+          set +e
+          run_pool lookup > "$dir/pool-lookup.log" 2>&1
+          lookup_rc=$?
+          run_pool original > "$dir/pool-original.log" 2>&1 &
+          job=$!
+          for i in $(seq 1 35); do
+            grep -q '^EXPRESSION_START original' "$dir/pool-original.log" && break
+            kill -0 "$job" 2>/dev/null || break
+            sleep 1
+          done
+          if grep -q '^EXPRESSION_START original' "$dir/pool-original.log" && kill -0 "$job" 2>/dev/null; then
+            sleep 3
+            pid=$(awk '/^EXPRESSION_START original/{print $NF; exit}' "$dir/pool-original.log")
+            docker compose exec -T db psql -U postgres -d tww -c "SELECT pid, state, wait_event_type, wait_event, left(query,180) AS query FROM pg_stat_activity WHERE datname='tww' ORDER BY pid" > "$dir/pool-db-activity.log" 2>&1
+            if [[ "$pid" =~ ^[0-9]+$ ]]; then
+              docker compose exec -T --privileged -u root qgis timeout 15s gdb -batch -ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'thread apply all bt 25' -p "$pid" > "$dir/pool-native-stack.log" 2>&1
+            fi
+          fi
+          wait "$job"
+          original_rc=$?
+          set -e
+          cat "$dir"/pool-lookup.log "$dir"/pool-original.log
+          printf 'case\texit\nlookup\t%s\noriginal\t%s\n' "$lookup_rc" "$original_rc" | tee "$dir/pool-status.tsv"
+          if [ -f "$dir/pool-native-stack.log" ]; then
+            grep -E 'QSemaphore|QgsConnectionPool|QgsPostgresFeatureIterator|QgsValueRelationFieldFormatter|QgsRelationReferenceFieldFormatter|fcnRepresentValue' "$dir/pool-native-stack.log" | head -50 || true
+          fi
+          test "$lookup_rc" = 0
+          grep -qx POOL_PROBE_DONE "$dir/pool-lookup.log"
+          grep -q '^EXPRESSION_START original' "$dir/pool-original.log"
+          test "$original_rc" = 124
       - name: Compare independent QGIS Desktop processes
+        if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/fk-results"
           summary="$RUNNER_TEMP/fk-results/status.tsv"
@@ -76,28 +117,18 @@ jobs:
             tail -n 8 "$RUNNER_TEMP/fk-results/$name.log"
           }
           sql 'SELECT obj_id, fk_next_special_building, fk_main_structure FROM tww_od.log_card ORDER BY obj_id'
-          # All eight combinations on identical cyclic source data.
-          # Interleave positive and negative controls; do not mutate widgets.
-          probe cyclic-111 mask-111
-          probe cyclic-000 mask-000
-          for mask in 100 010 001 110 101 011; do
-            probe "cyclic-$mask" "mask-$mask"
-          done
-          probe cyclic-null-guard null-guard
-          probe cyclic-111-repeat mask-111
-          probe cyclic-000-repeat mask-000
+          probe cyclic-original original
+          probe cyclic-lookup nested-lookup
+          probe cyclic-lookup-repeat nested-lookup
+          probe cyclic-original-repeat original
           sql 'UPDATE tww_od.log_card SET fk_next_special_building = NULL'
-          probe all-null-111 mask-111
-          probe all-null-000 mask-000
+          probe all-null-lookup nested-lookup
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-          # Expected timeouts count as observations, not failed assertions.
-          # Require successful raw-label positive controls and reproducible
-          # original-expression timeout, with the original widgets unchanged.
-          grep -q $'^cyclic-000\t0\tyes\tyes\tyes$' "$summary"
-          grep -q $'^cyclic-000-repeat\t0\tyes\tyes\tyes$' "$summary"
-          grep -q $'^all-null-000\t0\tyes\tyes\tyes$' "$summary"
-          grep -q $'^cyclic-111\t124\tno\tno\tno$' "$summary"
-          grep -q $'^cyclic-111-repeat\t124\tno\tno\tno$' "$summary"
+          # Original Desktop timeouts are intermittent observations, not
+          # deterministic assertions. The pool experiment above is controlled.
+          for case in cyclic-lookup cyclic-lookup-repeat all-null-lookup; do
+            grep -q "^$case"$'\t0\tyes\tyes\tyes$' "$summary"
+          done
       - name: Upload GUI evidence
         if: always()
         uses: actions/upload-artifact@v4
