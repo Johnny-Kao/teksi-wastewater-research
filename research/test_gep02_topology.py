@@ -69,15 +69,22 @@ class TestLogCardTopology(upstream.TestCatchmentAreaTotals):
                 for card in expected:
                     self.assertIn(card, msg)
                 self.assertNotIn(c, msg)
-            for query in (
+            queries = [
                 "SELECT tww_app.update_catchment_area_totals(NULL, true)",
                 "SELECT tww_app.refresh_materialized_views('tww_app','vw_catchment_area_totals_aggregated')",
-            ):
+            ]
+            if os.environ["GEP02_MODE"] == "view":
+                queries.extend([
+                    "REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated",
+                    "REFRESH MATERIALIZED VIEW CONCURRENTLY tww_app.vw_catchment_area_totals_aggregated",
+                ])
+            for query in queries:
                 with self.assertRaisesRegex(psycopg.Error, "Log card downstream chains do not terminate"):
                     with self.conn.transaction():
                         self.cursor().execute(query)
                 self.assertEqual(self.population(totals[a]), 70)
                 self.assertEqual(self.population(totals[c]), 30)
+                print("BLOCKED", query, flush=True)
             # Repair is explicit, not performed by the checker.
             self.link(a, None)
             with patch.object(DatabaseUtils, "fetchall", side_effect=fetchall):

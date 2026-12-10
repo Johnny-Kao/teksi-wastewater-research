@@ -3,6 +3,8 @@ from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
+variant = sys.argv[2] if len(sys.argv) > 2 else 'entrypoints'
+assert variant in ('entrypoints', 'view')
 sql_dir = root / "datamodel/app/sql_functions"
 helper = """-- Every downstream chain in the GEP aggregation must end at NULL.
 CREATE OR REPLACE FUNCTION tww_app.log_card_unrooted_ids()
@@ -34,6 +36,8 @@ BEGIN
 END;
 $$;
 """
+if variant == 'view':
+    helper = helper.replace('RETURNS void LANGUAGE plpgsql AS $$', 'RETURNS boolean LANGUAGE plpgsql STABLE AS $$').replace('    END IF;\nEND;', '    END IF;\n    RETURN true;\nEND;')
 (sql_dir / "log_card_topology.sql").write_text(helper)
 
 def replace(path, before, after):
@@ -41,12 +45,17 @@ def replace(path, before, after):
     assert text.count(before) == 1, (path, before)
     path.write_text(text.replace(before, after, 1))
 
-replace(sql_dir / "update_catchment_area_totals.sql",
-        "REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated WITH DATA;",
-        "PERFORM tww_app.assert_log_card_topology();\n\nREFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated WITH DATA;")
-replace(sql_dir / "meta_functions.sql",
-        "            EXECUTE format('SELECT COUNT(*) FROM %I.%I'",
-        "            IF mv_record.schemaname = 'tww_app' AND mv_record.matviewname = 'vw_catchment_area_totals_aggregated' THEN\n                PERFORM tww_app.assert_log_card_topology();\n            END IF;\n            EXECUTE format('SELECT COUNT(*) FROM %I.%I'")
+if variant == 'entrypoints':
+    replace(sql_dir / "update_catchment_area_totals.sql",
+            "REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated WITH DATA;",
+            "PERFORM tww_app.assert_log_card_topology();\n\nREFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated WITH DATA;")
+    replace(sql_dir / "meta_functions.sql",
+            "            EXECUTE format('SELECT COUNT(*) FROM %I.%I'",
+            "            IF mv_record.schemaname = 'tww_app' AND mv_record.matviewname = 'vw_catchment_area_totals_aggregated' THEN\n                PERFORM tww_app.assert_log_card_topology();\n            END IF;\n            EXECUTE format('SELECT COUNT(*) FROM %I.%I'")
+else:
+    replace(root / "datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql",
+            "   WITH DATA;",
+            "   WHERE tww_app.assert_log_card_topology()\n   WITH DATA;")
 checker = root / "plugin/teksi_wastewater/utils/database_utils.py"
 replace(checker, "            # Add other checks here",
         "            (\"log_card_topology\", self._check_log_card_topology),\n            # Add other checks here")

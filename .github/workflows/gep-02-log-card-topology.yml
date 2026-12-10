@@ -53,6 +53,19 @@ jobs:
       - name: Candidate native regression
         run: |
           docker compose run --rm -e GEP02_MODE=candidate -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+      - name: Apply view-level alternative and install fresh schema
+        run: |
+          git restore datamodel/app/sql_functions plugin/teksi_wastewater/utils/database_utils.py
+          python3 ../research/research/gep02_apply_candidate.py . view
+          git diff --check
+          git diff --stat
+          docker compose exec -T db dropdb -U postgres tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: View-level candidate and full datamodel regression
+        run: |
+          docker compose run --rm -e GEP02_MODE=view -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+          docker compose run --rm -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel --ignore=datamodel/test/test_gep02_topology.py -q
       - name: Database logs
         if: always()
         run: docker compose logs --tail=60 db
