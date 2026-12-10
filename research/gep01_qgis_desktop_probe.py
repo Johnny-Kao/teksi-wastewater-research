@@ -49,7 +49,29 @@ def begin():
     main_idx = layer.fields().indexFromName("fk_main_structure")
     assert idx >= 0 and main_idx >= 0
     log("WIDGET", layer.editorWidgetSetup(idx).type(), layer.editorWidgetSetup(idx).config())
-    if MODE == "text":
+    display_fields = ("ss_function", "ma_function", "ii_kind")
+    original_expression = layer.displayExpression()
+    log("RAW_DISPLAY_INPUTS", [(str(f["obj_id"]), [str(f[n]) for n in display_fields]) for f in layer.getFeatures()])
+    if MODE.startswith("mask-"):
+        # The mask selects which original formatter calls remain. Every
+        # widget, reference, and other part of the expression stays identical.
+        mask = MODE.removeprefix("mask-")
+        assert len(mask) == 3 and set(mask) <= {"0", "1"}
+        expr = original_expression
+        for name, keep in zip(display_fields, mask):
+            token = f'represent_value("{name}")'
+            assert expr.count(token) == 1, (name, expr)
+            if keep == "0":
+                expr = expr.replace(token, f'"{name}"')
+        layer.setDisplayExpression(expr)
+    elif MODE == "null-guard":
+        expr = original_expression
+        for name in display_fields:
+            token = f'represent_value("{name}")'
+            assert expr.count(token) == 1
+            expr = expr.replace(token, f'if("{name}" IS NULL, NULL, {token})')
+        layer.setDisplayExpression(expr)
+    elif MODE == "text":
         layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup("TextEdit", {}))
     elif MODE == "plain-label":
         layer.setDisplayExpression('"obj_id"')
@@ -61,6 +83,7 @@ def begin():
             if MODE == "non-fk-text" and field.name() in ("fk_next_special_building", "fk_main_structure"):
                 continue
             layer.setEditorWidgetSetup(i, QgsEditorWidgetSetup("TextEdit", {}))
+    log("DISPLAY_EXPRESSION", repr(layer.displayExpression()))
     log("LAYER_FIELDS", [(i, f.name(), layer.editorWidgetSetup(i).type()) for i, f in enumerate(layer.fields())])
     log("COLUMN_CONFIG", [(c.name, c.hidden) for c in layer.attributeTableConfig().columns()])
     iface.setActiveLayer(layer)

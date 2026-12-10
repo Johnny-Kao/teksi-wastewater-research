@@ -13,7 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {source: baseline, ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac, qgis: 4.4-resolute}
           - {source: fixed, ref: 6488b86c442edc317bcb0955a3eaf2695bd769c8, qgis: 4.4-resolute}
     env:
       QGIS_TEST_VERSION: ${{ matrix.qgis }}
@@ -73,30 +72,32 @@ jobs:
             if grep -qx GUI_RESPONSIVE "$RUNNER_TEMP/fk-results/$name.log"; then responsive=yes; else responsive=no; fi
             if grep -qx FK_DONE "$RUNNER_TEMP/fk-results/$name.log"; then fkdone=yes; else fkdone=no; fi
             printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$responsive" "$fkdone" "$done" | tee -a "$summary"
-            grep -E 'DESKTOP_READY|PROJECT_READ_START|PROJECT_LOADED|LAYER_FIELDS|COLUMN_CONFIG|TABLE|GUI_|FK_|CELL_START|CELL_DONE|Traceback|Error:|Fatal Python|Timeout' "$RUNNER_TEMP/fk-results/$name.log" | tail -n 70 || true
+            grep -E 'DESKTOP_READY|PROJECT_READ_START|PROJECT_LOADED|RAW_DISPLAY_INPUTS|DISPLAY_EXPRESSION|LAYER_FIELDS|COLUMN_CONFIG|TABLE|GUI_|FK_|CELL_START|CELL_DONE|Traceback|Error:|Fatal Python|Timeout' "$RUNNER_TEMP/fk-results/$name.log" | tail -n 70 || true
             tail -n 8 "$RUNNER_TEMP/fk-results/$name.log"
           }
           sql 'SELECT obj_id, fk_next_special_building, fk_main_structure FROM tww_od.log_card ORDER BY obj_id'
-          probe imported original
+          # All eight combinations on identical cyclic source data.
+          # Interleave positive and negative controls; do not mutate widgets.
+          probe cyclic-111 mask-111
+          probe cyclic-000 mask-000
+          for mask in 100 010 001 110 101 011; do
+            probe "cyclic-$mask" "mask-$mask"
+          done
+          probe cyclic-null-guard null-guard
+          probe cyclic-111-repeat mask-111
+          probe cyclic-000-repeat mask-000
           sql 'UPDATE tww_od.log_card SET fk_next_special_building = NULL'
-          probe all-null original
-          probe all-null-full-scan full-scan
-          probe all-null-all-text all-text
-          if [ "${{ matrix.source }}" = fixed ]; then
-            sql "UPDATE tww_od.log_card SET fk_next_special_building = 'ch080qwzSK000001' WHERE obj_id IN ('ch080qwzSK000002','ch080qwzSK000003','ch080qwzSK000004')"
-            probe acyclic original
-            sql "UPDATE tww_od.log_card SET fk_next_special_building = obj_id WHERE obj_id = 'ch080qwzSK000001'"
-            probe self-loop original
-            probe self-loop-text text
-            probe self-loop-simple-label plain-label
-            probe self-loop-both-text both-text
-            probe self-loop-non-fk-text non-fk-text
-            probe self-loop-all-text all-text
-          fi
+          probe all-null-111 mask-111
+          probe all-null-000 mask-000
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-          # Run all independent diagnostics even if one control times out.
-          # Require a usable desktop control; inspect FK and scan outcomes separately.
-          grep -q $'^all-null\t0\tyes\tyes\tyes$' "$summary"
+          # Expected timeouts count as observations, not failed assertions.
+          # Require successful raw-label positive controls and reproducible
+          # original-expression timeout, with the original widgets unchanged.
+          grep -q $'^cyclic-000\t0\tyes\tyes\tyes$' "$summary"
+          grep -q $'^cyclic-000-repeat\t0\tyes\tyes\tyes$' "$summary"
+          grep -q $'^all-null-000\t0\tyes\tyes\tyes$' "$summary"
+          grep -q $'^cyclic-111\t124\tno\tno\tno$' "$summary"
+          grep -q $'^cyclic-111-repeat\t124\tno\tno\tno$' "$summary"
       - name: Upload GUI evidence
         if: always()
         uses: actions/upload-artifact@v4
