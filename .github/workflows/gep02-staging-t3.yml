@@ -1,0 +1,242 @@
+name: GEP-02 exact C3 staging QC
+on:
+  push:
+    branches: [research/gep02-staging-t3]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STAGING_HEAD: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+  PGSERVICE: pg_tww
+  DB_NAME: tww
+jobs:
+  native-red-green:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          fetch-depth: 3
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Exact head and source scope
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD~2)" = 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          git diff --check HEAD~2 HEAD
+          cp .env.example .env
+          docker compose up -d db
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+      - name: Baseline RED on the submitted regression test
+        run: |
+          git restore --source=HEAD~2 -- datamodel/app/sql_functions/log_card_topology.sql datamodel/app/sql_functions/meta_functions.sql datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          set +e
+          docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -k circular_downstream -vv > "${RUNNER_TEMP}/red.log" 2>&1
+          status=$?
+          set -e
+          tail -80 "${RUNNER_TEMP}/red.log"
+          test "$status" -eq 1
+          grep -F 'not raised' "${RUNNER_TEMP}/red.log"
+          git restore --source=HEAD -- datamodel/app/sql_functions/log_card_topology.sql datamodel/app/sql_functions/meta_functions.sql datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql
+          git diff --exit-code
+      - name: Exact staging GREEN
+        run: |
+          docker compose exec -T db dropdb -U postgres tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -vv
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=80 db
+  upgrade-restore:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [valid, cycle, stale]
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: eb79aeadcb0a839b8a00e088547df25da8b0bb0d
+          path: legacy
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup and legacy database
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          cp .env.example .env
+          docker compose up -d db
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm -v "$GITHUB_WORKSPACE/legacy:/legacy:ro" pum -p pg_tww -d /legacy/datamodel install -p SRID 2056
+      - name: Seed legacy relationships and upgrade
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          sql() { docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -Atc "$1"; }
+          sql "INSERT INTO tww_od.log_card(obj_id) VALUES ('ch080qwzSK000001'),('ch080qwzSK000002'),('ch080qwzSK000003'); UPDATE tww_od.log_card SET fk_next_special_building='ch080qwzSK000001' WHERE obj_id='ch080qwzSK000002';"
+          if [ "$SCENARIO" = cycle ]; then
+            sql "UPDATE tww_od.log_card SET fk_next_special_building=obj_id WHERE obj_id='ch080qwzSK000001';"
+          fi
+          sql "REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated;"
+          sql "SELECT obj_id, coalesce(fk_next_special_building,'') FROM tww_od.log_card ORDER BY obj_id" > "${RUNNER_TEMP}/links.before"
+          docker compose run --rm pum -p pg_tww -d datamodel upgrade -p SRID 2056
+          sql "SELECT obj_id, coalesce(fk_next_special_building,'') FROM tww_od.log_card ORDER BY obj_id" > "${RUNNER_TEMP}/links.after"
+          diff -u "${RUNNER_TEMP}/links.before" "${RUNNER_TEMP}/links.after"
+          populated=$(sql "SELECT ispopulated FROM pg_matviews WHERE schemaname='tww_app' AND matviewname='vw_catchment_area_totals_aggregated'")
+          if [ "$SCENARIO" = cycle ]; then test "$populated" = f; else test "$populated" = t; fi
+      - name: Refresh-all, prior result and recovery
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          sql() { docker compose exec -T db psql -U postgres -d tww -v ON_ERROR_STOP=1 -Atc "$1"; }
+          if [ "$SCENARIO" = stale ]; then
+            sql "UPDATE tww_od.log_card SET fk_next_special_building=obj_id WHERE obj_id='ch080qwzSK000001'"
+          fi
+          sql "CREATE MATERIALIZED VIEW tww_app.gep02_qc_probe AS SELECT count(*) AS n FROM tww_od.log_card; CREATE UNIQUE INDEX gep02_qc_probe_n ON tww_app.gep02_qc_probe(n)"
+          before=$(sql "SELECT n FROM tww_app.gep02_qc_probe")
+          sql "INSERT INTO tww_od.log_card(obj_id) VALUES ('ch080qwzSK000004')"
+          if [ "$SCENARIO" != valid ]; then
+            if sql "SELECT tww_app.refresh_materialized_views('tww_app',NULL,true)" > "${RUNNER_TEMP}/refresh-all.log" 2>&1; then
+              echo "Unexpected successful refresh-all"; exit 1
+            fi
+            cat "${RUNNER_TEMP}/refresh-all.log"
+            grep -F 'Log card downstream chains do not terminate' "${RUNNER_TEMP}/refresh-all.log"
+            test "$(sql "SELECT n FROM tww_app.gep02_qc_probe")" = "$before"
+            sql "SELECT tww_app.refresh_materialized_views('tww_app','gep02_qc_probe')"
+          else
+            sql "SELECT tww_app.refresh_materialized_views('tww_app',NULL,true)"
+          fi
+          test "$(sql "SELECT n FROM tww_app.gep02_qc_probe")" = "$((before+1))"
+          sql "DROP MATERIALIZED VIEW tww_app.gep02_qc_probe; DELETE FROM tww_od.log_card WHERE obj_id='ch080qwzSK000004'"
+          if [ "$SCENARIO" = stale ]; then
+            test "$(sql "SELECT ispopulated FROM pg_matviews WHERE schemaname='tww_app' AND matviewname='vw_catchment_area_totals_aggregated'")" = t
+          fi
+      - name: Native dump and restore with source links preserved
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          sql() { docker compose exec -T db psql -U postgres -d "$1" -v ON_ERROR_STOP=1 -Atc "$2"; }
+          query="SELECT obj_id, coalesce(fk_next_special_building,'') FROM tww_od.log_card ORDER BY obj_id"
+          sql tww "$query" > "${RUNNER_TEMP}/dump.links"
+          docker compose exec -T db pg_dump -U postgres -Fc tww > "${RUNNER_TEMP}/tww.dump"
+          docker compose exec -T db createdb -U postgres -T template0 tww_restore
+          docker compose exec -T db pg_restore -U postgres --exit-on-error -d tww_restore < "${RUNNER_TEMP}/tww.dump"
+          sql tww_restore "$query" > "${RUNNER_TEMP}/restored.links"
+          diff -u "${RUNNER_TEMP}/dump.links" "${RUNNER_TEMP}/restored.links"
+          for database in tww tww_restore; do
+            if [ "$SCENARIO" != valid ]; then
+              sql "$database" "UPDATE tww_od.log_card SET fk_next_special_building=NULL WHERE obj_id='ch080qwzSK000001'"
+            fi
+            sql "$database" "SELECT tww_app.refresh_materialized_views('tww_app','vw_catchment_area_totals_aggregated')"
+            test "$(sql "$database" "SELECT ispopulated FROM pg_matviews WHERE schemaname='tww_app' AND matviewname='vw_catchment_area_totals_aggregated'")" = t
+          done
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=120 db
+  compatibility:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pr: 1283, sha: 6488b86c442edc317bcb0955a3eaf2695bd769c8}
+          - {pr: 1290, sha: 7b6ecc937980e9687c834b8e5a406935545a0ce4}
+          - {pr: 1293, sha: 0192bb3babde674f98ecfc177ac569bd2b07e2c6}
+    env:
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          fetch-depth: 0
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Combine exact staging and pinned PR in isolated runner
+        env:
+          PR_HEAD: ${{ matrix.sha }}
+          PR_NUMBER: ${{ matrix.pr }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          git fetch https://github.com/teksi/wastewater.git "refs/pull/$PR_NUMBER/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
+          git -c user.name='QC' -c user.email='qc@example.invalid' merge --no-commit --no-ff "$PR_HEAD"
+          git diff --cached --check
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          if [ "$PR_NUMBER" = 1283 ]; then
+            cp ../research/research/gep-01/test_gep01.py plugin/tests/qgis/test_gep01.py
+            cp ../research/research/test_gep02_dss_separation.py plugin/tests/qgis/
+          fi
+      - name: Native database install
+        run: |
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -vv
+      - name: Native PR compatibility tests
+        env:
+          PR_NUMBER: ${{ matrix.pr }}
+        run: |
+          case "$PR_NUMBER" in
+            1283) docker compose exec -T -e GEP02_INTEGRATION_MODE=c3 -e GEP02_MAPPING=true qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep02_dss_separation.py::TestGep02Separation::test_dss_exchange_and_aggregation_are_independent -s -vv -c /usr/src/plugin/pytest.ini' ;;
+            1290) docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_topology_refresh_974.py /usr/src/plugin/tests/qgis/test_topology_refresh_974_acceptance.py -vv -c /usr/src/plugin/pytest.ini' ;;
+            1293) docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py -vv -c /usr/src/plugin/pytest.ini' ;;
+          esac
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
+  exact-style:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Upstream hooks on exact diff
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD~2)" = 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          git diff --check HEAD~2 HEAD
+          pip install pre-commit
+          mapfile -t changed_files < <(git diff --name-only HEAD~2 HEAD)
+          pre-commit run --show-diff-on-failure --files "${changed_files[@]}"
+          git diff --exit-code
