@@ -48,8 +48,8 @@ class TestHardening(fixtures.TestLogCardTopology):
                 }), flush=True)
 
     def test_recreate_existing_view(self):
-        if MODE != "view":
-            self.skipTest("view candidate only")
+        if MODE not in ("view", "reuse"):
+            self.skipTest("view-level candidates only")
         a, b, c, d, totals = self.fixture()
         definition = Path("/pum/datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql").read_text()
         # Same CREATE ... WITH DATA as upstream PUM app rebuild, within a savepoint.
@@ -72,8 +72,8 @@ class TestHardening(fixtures.TestLogCardTopology):
         self.assertEqual(self.select("log_card", a, schema="tww_od")["fk_next_special_building"], a)
 
     def test_empty_aggregation(self):
-        if MODE != "view":
-            self.skipTest("view candidate only")
+        if MODE not in ("view", "reuse"):
+            self.skipTest("view-level candidates only")
         a, _ = self.make_log_card("No totals", 2603000)
         self.link(a, a)
         self.assertEqual(self.cursor().execute("SELECT count(*) FROM tww_od.catchment_area_totals").fetchone()[0], 0)
@@ -87,8 +87,8 @@ class TestHardening(fixtures.TestLogCardTopology):
             print("EMPTY_AGGREGATION ALLOWED", flush=True)
 
     def test_z_overlapping_transactions(self):
-        if MODE != "view":
-            self.skipTest("view candidate only")
+        if MODE not in ("view", "reuse"):
+            self.skipTest("view-level candidates only")
         a, b, c, d, totals = self.fixture()
         self.conn.commit()
         dsn = f"service={os.environ.get('PGSERVICE','pg_tww')}"
