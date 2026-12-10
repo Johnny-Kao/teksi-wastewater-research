@@ -1,0 +1,105 @@
+name: Issue 745 staging evidence
+on:
+  push:
+    branches: [research/interlis-partial-export-integrity-745]
+    paths: [.github/workflows/research-issue745-staging-qc.yml]
+permissions:
+  contents: read
+jobs:
+  staging-evidence:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [benchmark, pr1283]
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact staging submission
+        uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 0192bb3babde674f98ecfc177ac569bd2b07e2c6
+          path: staging
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify staging revision and prepare isolated evidence
+        working-directory: staging
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -eux
+          test "$(git rev-parse HEAD)" = 0192bb3babde674f98ecfc177ac569bd2b07e2c6
+          if [ "$MODE" = pr1283 ]; then
+            git fetch --no-tags https://github.com/teksi/wastewater.git refs/pull/1283/head
+            test "$(git rev-parse FETCH_HEAD)" = 6488b86c442edc317bcb0955a3eaf2695bd769c8
+            git diff 2bbc151fedc2b6ec0578b0ab808b678d299b6eac FETCH_HEAD -- plugin/teksi_wastewater plugin/tests/qgis/test_interlis.py > /tmp/pr1283.patch
+            git apply --check /tmp/pr1283.patch
+            git apply /tmp/pr1283.patch
+          else
+            cp ../plugin/tests/qgis/test_issue745_research.py ../plugin/tests/qgis/test_partial_export_qc_research.py plugin/tests/qgis/
+            git diff --exit-code HEAD -- plugin/teksi_wastewater plugin/tests/qgis/test_interlis.py
+          fi
+      - name: Native environment
+        working-directory: staging
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+      - name: Initialize fresh database
+        working-directory: staging
+        run: |
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Benchmark exact staging production and compare baseline XTF
+        if: matrix.mode == 'benchmark'
+        working-directory: staging
+        run: |
+          set -o pipefail
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_partial_export_qc_research.py::TestPartialExportQC::test_existing_valid_selection_and_cost -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee staging-qc.log
+          grep -F 'ISSUE745_QC_EXISTING_SELECTION_VERIFIED' staging-qc.log
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("plugin/tests/qgis/output/issue745-qc-report.json").read_text())
+          assert report["mode"] == "fast-path"
+          for case, count, digest in (
+              ("full", 20, "ce667cb3eee03ed15df5ff72fd1f7352f194f9bcd40bfdc77941b1787032dad6"),
+              ("historical-selection", 11, "64521d47c6f06e439e9fe4b7720b699f42c3f6b1efe294f0a081955b7522fc48"),
+          ):
+              actual = report["cases"][case]
+              assert actual["object_count"] == count, actual
+              assert actual["object_sha256"] == digest, actual
+          print("STAGING_BASELINE_XTF_EQUIVALENT", flush=True)
+          PY
+      - name: Run upstream DSS test with both changes
+        if: matrix.mode == 'pr1283'
+        working-directory: staging
+        run: |
+          set -o pipefail
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee staging-qc.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-${{ matrix.mode }}
+          path: |
+            staging/staging-qc.log
+            staging/plugin/tests/qgis/output/issue745-qc-report.json
+            staging/plugin/tests/qgis/output/issue745-*.xtf
+      - name: DB logs
+        if: always()
+        working-directory: staging
+        run: docker compose logs --tail=80 db
