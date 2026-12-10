@@ -15,12 +15,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        qgis: [stable-noble, latest]
+        qgis: [4.4.0-resolute]
+        postgis: ["16-3.5", "14-3.3"]
     env:
       PGSERVICE: pg_tww
       DB_NAME: tww
       QGIS_TEST_VERSION: ${{ matrix.qgis }}
       COMPOSE_PROFILES: qgis
+      COMPOSE_FILE: docker-compose.yml:docker-compose.research.yml
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +31,7 @@ jobs:
       - name: Setup official test environment
         run: |
           cp .env.example .env
+          printf 'services:\n  db:\n    image: postgis/postgis:%s\n' '${{ matrix.postgis }}' > docker-compose.research.yml
           sudo ./plugin/scripts/download-interlis-libs.sh
           docker compose --profile qgis up --build -d
       - name: Install wastewater database
@@ -47,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: split-baseline-${{ matrix.qgis }}
+          name: split-baseline-${{ matrix.qgis }}-${{ matrix.postgis }}
           path: |
             split-baseline.log
             database.log
