@@ -1,0 +1,80 @@
+name: GEP-02 DSS and aggregation separation
+on:
+  push:
+    branches: [research/gep02-dss-separation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {mode: baseline, mapping: "true"}
+          - {mode: c2, mapping: "true"}
+          - {mode: c3, mapping: "true"}
+          - {mode: baseline, mapping: "false"}
+          - {mode: c2, mapping: "false"}
+          - {mode: c3, mapping: "false"}
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Reconstruct isolated candidate
+        env:
+          MODE: ${{ matrix.mode }}
+          MAPPING: ${{ matrix.mapping }}
+        run: |
+          test "$(git rev-parse HEAD)" = 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          if [ "$MAPPING" = true ]; then
+            git apply --check ../research/research/gep-01/fix.patch
+            git apply ../research/research/gep-01/fix.patch
+          fi
+          if [ "$MODE" != baseline ]; then
+            python3 ../research/research/gep02_apply_candidate.py . reuse_compat
+          fi
+          if [ "$MODE" = c3 ]; then
+            git restore -- plugin/teksi_wastewater/utils/database_utils.py
+          fi
+          git diff --check
+          git diff --stat
+          cp ../research/research/gep-01/test_gep01.py plugin/tests/qgis/test_gep01.py
+          cp ../research/research/test_gep02_dss_separation.py plugin/tests/qgis/
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Build upstream test services
+        run: docker compose --profile qgis up --build -d
+      - name: Native database install
+        run: |
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Actual DSS import export and refresh differential
+        env:
+          MODE: ${{ matrix.mode }}
+          MAPPING: ${{ matrix.mapping }}
+        run: |
+          docker compose exec -T -e GEP02_INTEGRATION_MODE="$MODE" -e GEP02_MAPPING="$MAPPING" qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep02_dss_separation.py::TestGep02Separation::test_dss_exchange_and_aggregation_are_independent -s -vv -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
