@@ -30,7 +30,7 @@ jobs:
       - name: Initialize native PostgreSQL
         run: |
           cp .env.example .env
-          cp ../research/research/test_gep02_topology.py datamodel/test/
+          cp ../research/research/test_gep02_topology.py ../research/research/gep02_hardening_probe.py datamodel/test/
           docker compose up -d db
           for i in $(seq 1 60); do
             if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
@@ -42,6 +42,9 @@ jobs:
       - name: Baseline native observation
         run: |
           docker compose run --rm -e GEP02_MODE=baseline -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+      - name: Baseline benchmark
+        run: |
+          docker compose run --rm -e GEP02_MODE=baseline -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs -k benchmark
       - name: Apply candidate and install fresh schema
         run: |
           python3 ../research/research/gep02_apply_candidate.py .
@@ -66,6 +69,9 @@ jobs:
         run: |
           docker compose run --rm -e GEP02_MODE=view -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
           docker compose run --rm -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel --ignore=datamodel/test/test_gep02_topology.py -q
+      - name: View candidate hardening
+        run: |
+          docker compose run --rm -e GEP02_MODE=view -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs
       - name: Database logs
         if: always()
         run: docker compose logs --tail=60 db
