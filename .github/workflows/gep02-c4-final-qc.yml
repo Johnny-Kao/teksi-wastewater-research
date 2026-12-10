@@ -1,0 +1,47 @@
+name: GEP-02 C4 final exact-head resource and snapshot QC
+on:
+  push:
+    branches: [research/gep02-c4-final-qc]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  final-qc:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: d46819acd077df3dd4c3a063c14399ca3a3151f9
+          fetch-depth: 3
+          path: upstream
+          persist-credentials: false
+      - name: Verify head and capture exact base definition
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = d46819acd077df3dd4c3a063c14399ca3a3151f9
+          test "$(git rev-parse HEAD~2)" = 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          git show HEAD~2:datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql > .gep02-baseline.sql
+          cp .env.example .env
+          docker compose up -d db
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Paired refresh benchmark and repeatable-read snapshot recovery
+        working-directory: upstream
+        run: |
+          probe() { docker compose run --rm -e PYTHONPATH=/pum -v "$GITHUB_WORKSPACE/research/research:/research:ro" --entrypoint python pum "$@"; }
+          probe /research/gep02_restore_safe_probe.py seed-valid
+          probe /research/gep02_c4_final_qc.py
+      - name: Database logs
+        if: always()
+        working-directory: upstream
+        run: docker compose logs --tail=100 db
