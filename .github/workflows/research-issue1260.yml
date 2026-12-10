@@ -1,10 +1,11 @@
-name: Research 1260 native split baseline
+name: Research 1260 native edit lifecycle
 on:
   push:
     branches: [research/1260-split-transaction-lifecycle]
     paths:
       - .github/workflows/research-issue1260.yml
       - plugin/tests/qgis/test_issue1260_split_research.py
+      - plugin/tests/qgis/test_issue1260_edit_lifecycle.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,8 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        qgis: [4.4.0-resolute]
-        postgis: ["16-3.5", "14-3.3"]
+        include:
+          - qgis: 4.4.0-resolute
+            postgis: "14-3.3"
+          - qgis: stable-noble
+            postgis: "16-3.5"
+          - qgis: latest
+            postgis: "16-3.5"
     env:
       PGSERVICE: pg_tww
       DB_NAME: tww
@@ -40,17 +46,17 @@ jobs:
           docker compose exec -T db dropdb -U postgres --if-exists tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Native split and rollback baseline
+      - name: Native pending edit, undo, redo and transaction checks
         run: |
           set -o pipefail
-          docker compose exec -T qgis sh -c 'timeout 1200 xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_issue1260_split_research.py -v -s -c /usr/src/plugin/pytest.ini' 2>&1 | tee split-baseline.log
+          docker compose exec -T qgis sh -c 'timeout 1200 xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_issue1260_edit_lifecycle.py -v -s -c /usr/src/plugin/pytest.ini' 2>&1 | tee edit-lifecycle.log
       - name: Database diagnostics
         if: always()
         run: docker compose logs --no-color db > database.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: split-baseline-${{ matrix.qgis }}-${{ matrix.postgis }}
+          name: edit-lifecycle-${{ matrix.qgis }}-${{ matrix.postgis }}
           path: |
-            split-baseline.log
+            edit-lifecycle.log
             database.log
