@@ -1,0 +1,62 @@
+name: Issue 745 GUI validation
+on:
+  push:
+    branches: [research/interlis-partial-export-integrity-745]
+    paths:
+      - .github/workflows/research-issue745-gui.yml
+      - plugin/tests/qgis/test_partial_export_gui_research.py
+permissions:
+  contents: read
+jobs:
+  gui:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 0192bb3babde674f98ecfc177ac569bd2b07e2c6
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup frozen staging checkout
+        working-directory: staging
+        run: |
+          test "$(git rev-parse HEAD)" = 0192bb3babde674f98ecfc177ac569bd2b07e2c6
+          cp ../plugin/tests/qgis/test_partial_export_gui_research.py plugin/tests/qgis/
+          git diff --exit-code
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+      - name: Initialize fresh database
+        working-directory: staging
+        run: |
+          for i in $(seq 1 60); do
+            if docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Exercise real GUI action and message bar
+        working-directory: staging
+        run: |
+          set -o pipefail
+          docker compose exec -T qgis sh -c 'timeout 1200 xvfb-run -a -s "-screen 0 1600x900x24" pytest /usr/src/plugin/tests/qgis/test_partial_export_gui_research.py::TestPartialExportGUI::test_real_gui_action -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee gui-qc.log
+          grep -F 'ISSUE745_GUI_VERIFIED' gui-qc.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue745-gui-evidence
+          path: |
+            staging/gui-qc.log
+            staging/plugin/tests/qgis/output/issue745-gui-*.png
+            staging/plugin/tests/qgis/output/issue745-gui-*.log
