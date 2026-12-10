@@ -1,0 +1,166 @@
+name: GEP-02 restore-safe C4 research
+on:
+  push:
+    branches: [research/gep02-restore-safe-c4]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PGSERVICE: pg_tww
+  DB_NAME: tww
+  C3_HEAD: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+jobs:
+  postgres:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh-stale, fresh-cycle, legacy-valid, legacy-cycle]
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          fetch-depth: 3
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: startsWith(matrix.scenario, 'legacy')
+        with:
+          repository: teksi/wastewater
+          ref: eb79aeadcb0a839b8a00e088547df25da8b0bb0d
+          path: legacy
+          submodules: recursive
+          persist-credentials: false
+      - name: Reconstruct and inspect candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$C3_HEAD"
+          python3 ../research/research/gep02_apply_restore_safe.py .
+          git diff --check
+          git diff --stat HEAD~2
+          cp .env.example .env
+          docker compose up -d db
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+      - name: Install and seed native fixture
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          probe() { docker compose run --rm -e PYTHONPATH=/pum -v "$GITHUB_WORKSPACE/research/research:/research:ro" --entrypoint python pum /research/gep02_restore_safe_probe.py "$@"; }
+          if [[ "$SCENARIO" == legacy-* ]]; then
+            docker compose run --rm -v "$GITHUB_WORKSPACE/legacy:/legacy:ro" pum -p pg_tww -d /legacy/datamodel install -p SRID 2056
+          else
+            docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          fi
+          if [[ "$SCENARIO" == *-cycle ]]; then
+            probe seed-cycle
+          else
+            probe seed-valid
+          fi
+          if [[ "$SCENARIO" == legacy-* ]]; then
+            docker compose run --rm pum -p pg_tww -d datamodel upgrade -p SRID 2056
+          fi
+          if [[ "$SCENARIO" == fresh-stale ]]; then
+            probe stale
+          elif [[ "$SCENARIO" == *-cycle ]]; then
+            probe verify-cycle
+          else
+            probe verify-valid
+          fi
+      - name: Backup and strict restore without excluding any entries
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          sql() { docker compose exec -T db psql -U postgres -d "$1" -v ON_ERROR_STOP=1 -Atc "$2"; }
+          probe() { docker compose run --rm -e PYTHONPATH=/pum -v "$GITHUB_WORKSPACE/research/research:/research:ro" --entrypoint python pum /research/gep02_restore_safe_probe.py "$@"; }
+          query="SELECT obj_id,coalesce(fk_next_special_building,'') FROM tww_od.log_card ORDER BY obj_id"
+          sql tww "$query" > "${RUNNER_TEMP}/links.before"
+          docker compose exec -T db pg_dump -U postgres -Fc tww > "${RUNNER_TEMP}/tww.dump"
+          docker compose exec -T db createdb -U postgres -T template0 tww_restore
+          docker compose exec -T db pg_restore -U postgres --exit-on-error -d tww_restore < "${RUNNER_TEMP}/tww.dump"
+          sql tww_restore "$query" > "${RUNNER_TEMP}/links.after"
+          diff -u "${RUNNER_TEMP}/links.before" "${RUNNER_TEMP}/links.after"
+          if [[ "$SCENARIO" == legacy-valid ]]; then
+            probe verify-valid tww_restore
+          else
+            probe verify-cycle tww_restore
+            probe exercise tww_restore
+            probe exercise tww
+          fi
+      - name: Previously merged native regression tests
+        run: |
+          docker compose exec -T db dropdb -U postgres tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose run --rm --entrypoint pytest pum datamodel/test/test_catchment_area_totals.py -k 'not circular_downstream' -vv
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
+  dss:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mapping: ["false", "true"]
+    env:
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 76c2d4971ad586ee79a0db37f9053f30b7ab9cff
+          fetch-depth: 3
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply C4 and isolate mapping scenario
+        env:
+          MAPPING: ${{ matrix.mapping }}
+        run: |
+          python3 ../research/research/gep02_apply_restore_safe.py .
+          if [ "$MAPPING" = true ]; then
+            git apply --check ../research/research/gep-01/fix.patch
+            git apply ../research/research/gep-01/fix.patch
+          fi
+          cp ../research/research/gep-01/test_gep01.py plugin/tests/qgis/test_gep01.py
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path("../research/research/test_gep02_dss_separation.py").read_text()
+          s = s.replace('if MODE == "baseline":', 'if MODE in ("baseline", "c4"):')
+          Path("plugin/tests/qgis/test_gep02_dss_separation.py").write_text(s)
+          PY
+          git diff --check
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Install native services
+        run: |
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: DSS cyclic exchange and repaired export
+        env:
+          MAPPING: ${{ matrix.mapping }}
+        run: |
+          docker compose exec -T -e GEP02_INTEGRATION_MODE=c4 -e GEP02_MAPPING="$MAPPING" qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_gep02_dss_separation.py::TestGep02Separation::test_dss_exchange_and_aggregation_are_independent -s -vv -c /usr/src/plugin/pytest.ini'
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
