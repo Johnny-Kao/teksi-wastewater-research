@@ -1,0 +1,54 @@
+name: Issue 745 native partial DSS export
+on:
+  push:
+    branches: [research/interlis-partial-export-integrity-745]
+    paths:
+      - plugin/tests/qgis/test_issue745_research.py
+      - .github/workflows/research-issue745.yml
+permissions:
+  contents: read
+jobs:
+  native-baseline:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup native upstream environment
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+      - name: Initialize fresh PostgreSQL database
+        run: |
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native RED and controls
+        run: |
+          set -o pipefail
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_issue745_research.py::TestIssue745::test_issue745_native_differential -s -v -c /usr/src/plugin/pytest.ini' 2>&1 | tee issue745.log
+          grep -F 'ISSUE745 BASELINE REPRODUCED 4/4' issue745.log
+      - name: Preserve XTF and log evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue745-native-baseline
+          path: |
+            issue745.log
+            plugin/tests/qgis/output/issue745-*
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=80 db
