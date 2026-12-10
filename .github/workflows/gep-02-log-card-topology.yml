@@ -1,0 +1,58 @@
+name: GEP-02 native log card topology
+on:
+  push:
+    branches: [research/gep-02-log-card-topology]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: upstream
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 2bbc151fedc2b6ec0578b0ab808b678d299b6eac
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Initialize native PostgreSQL
+        run: |
+          cp .env.example .env
+          cp ../research/research/test_gep02_topology.py datamodel/test/
+          docker compose up -d db
+          for i in $(seq 1 60); do
+            if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
+            sleep 2
+          done
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Baseline native observation
+        run: |
+          docker compose run --rm -e GEP02_MODE=baseline -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+      - name: Apply candidate and install fresh schema
+        run: |
+          python3 ../research/research/gep02_apply_candidate.py .
+          git diff --check
+          git diff --stat
+          docker compose exec -T db dropdb -U postgres tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Candidate native regression
+        run: |
+          docker compose run --rm -e GEP02_MODE=candidate -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=60 db
