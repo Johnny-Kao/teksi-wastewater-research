@@ -1,0 +1,45 @@
+name: GEP-02 C4 final Stable DSS isolated retry
+on:
+  push:
+    branches: [research/gep02-c4-stable-dss-final]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stable-dss:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: d46819acd077df3dd4c3a063c14399ca3a3151f9
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify exact staging head
+        run: test "$(git rev-parse HEAD)" = d46819acd077df3dd4c3a063c14399ca3a3151f9
+      - name: Setup env
+        run: cp .env.example .env
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Docker build
+        run: docker compose --profile qgis up --build -d
+      - name: Wait for DB
+        run: |
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+      - name: Initialize clean database
+        run: |
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Exact upstream Stable DSS test on clean QGIS process
+        timeout-minutes: 18
+        run: |
+          docker compose exec -T -e PYTHONUNBUFFERED=1 qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -s -vv -o faulthandler_timeout=180 -c /usr/src/plugin/pytest.ini'
+      - name: Database and QGIS logs
+        if: always()
+        run: docker compose logs --tail=200 db qgis
