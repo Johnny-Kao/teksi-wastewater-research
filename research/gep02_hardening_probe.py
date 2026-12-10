@@ -28,7 +28,7 @@ class TestHardening(fixtures.TestLogCardTopology):
                 self.cursor().execute("""
                     INSERT INTO tww_od.log_card(obj_id, fk_next_special_building)
                     SELECT 'ch000000LC' || lpad((100000+i)::text,6,'0'),
-                           CASE WHEN i % 10 = 1 THEN %s
+                           CASE WHEN mod(i, 10) = 1 THEN %s
                                 ELSE 'ch000000LC' || lpad((100000+i-1)::text,6,'0')
                            END
                     FROM generate_series(1,%s) AS s(i)
