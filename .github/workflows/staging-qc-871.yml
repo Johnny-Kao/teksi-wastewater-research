@@ -1,0 +1,74 @@
+name: Issue 871 exact staging QC
+on:
+  push:
+    branches: [research/staging-qc-871]
+    paths: [.github/workflows/staging-qc-871.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-head-qc:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 73a8225439a63828375e1336784c20cf3925caaf
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify scope and clean merge with related PR
+        run: |
+          set -eux
+          base=731ce6ae2caff045ac461725b0a9cfdf04b42535
+          test "$(git rev-parse HEAD)" = 73a8225439a63828375e1336784c20cf3925caaf
+          test "$(git rev-list --count "$base"..HEAD)" = 2
+          test "$(git rev-parse HEAD:plugin/teksi_wastewater/tools/twwmaptools.py)" = e58dd7eea122b6b522233e8e90850a721757fd6a
+          git diff --check "$base" HEAD
+          git diff --stat "$base" HEAD
+          git fetch --no-tags https://github.com/teksi/wastewater.git refs/pull/1290/head
+          test "$(git rev-parse FETCH_HEAD)" = 7b6ecc937980e9687c834b8e5a406935545a0ce4
+          git merge-tree --write-tree HEAD FETCH_HEAD
+      - name: Native project pre-commit checks
+        run: |
+          python -m pip install pre-commit
+          pre-commit run --files plugin/teksi_wastewater/tools/twwmaptools.py plugin/tests/qgis/test_node_not_found_871.py plugin/.docker/Dockerfile --show-diff-on-failure
+          git diff --exit-code
+  independent-red-green:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 73a8225439a63828375e1336784c20cf3925caaf
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: RED - unmodified upstream implementation
+        run: |
+          set -euo pipefail
+          file=plugin/teksi_wastewater/tools/twwmaptools.py
+          trap 'git restore -- "$file"' EXIT
+          git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:"$file" > "$file"
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run -a python3 -B -m pytest /usr/src/plugin/tests/qgis/test_node_not_found_871.py -k missing_node -v -c /usr/src/plugin/pytest.ini --junitxml=/tmp/871-red.xml'
+          result=$?
+          set -e
+          test "$result" -eq 1
+          docker compose exec -T qgis python3 -c 'import xml.etree.ElementTree as ET; cases=ET.parse("/tmp/871-red.xml").findall(".//testcase"); assert len(cases)==4, len(cases); assert all(c.find("failure") is not None and "NodeNotFound" in (c.find("failure").text or "") for c in cases), "Expected all four cases to fail specifically with NodeNotFound"'
+      - name: GREEN - independent exact staging candidate
+        run: |
+          git diff --exit-code
+          docker compose exec -T qgis sh -c 'xvfb-run -a python3 -B -m pytest /usr/src/plugin/tests/qgis/test_node_not_found_871.py -v -c /usr/src/plugin/pytest.ini'
