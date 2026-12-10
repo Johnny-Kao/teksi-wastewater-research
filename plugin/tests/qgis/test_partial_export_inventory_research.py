@@ -106,11 +106,17 @@ class TestPartialExportInventory(TestInterlis):
                     assert actual == item["constraint"], (actual, item)
                 else:
                     raise AssertionError(f"FK inventory disagrees with PostgreSQL: {item}")
-            fields = ", ".join("s." + quote(role) for _, role in FIELDS)
-            report["refs"] = [list(r) for r in connection.exec_driver_sql(
-                f"SELECT s.t_ili_tid, {fields} FROM {qualified(schema, 'einzugsgebiet')} s WHERE s.t_ili_tid=%s",
-                (ca,),
-            ).fetchall()]
+            # ili2pg stores the transfer ID on a mapped parent table.
+            # Let the existing ORM resolve the joined inheritance instead
+            # of assuming the physical catchment table owns t_ili_tid.
+            cls = exporter.model_classes_interlis.einzugsgebiet
+            report["refs"] = [
+                list(row)
+                for row in session.query(
+                    cls.t_ili_tid, *(getattr(cls, role) for _, role in FIELDS)
+                ).filter(cls.t_ili_tid == ca).all()
+            ]
+            assert len(report["refs"]) == 1, (label, report["refs"])
             results[label] = report
             print("PARTIAL_EXPORT_INVENTORY", label, json.dumps(report, default=str), flush=True)
             # Deliberate rollback of research-only intermediate mapping.
