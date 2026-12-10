@@ -40,7 +40,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
           cp .env.example .env
           sudo ./plugin/scripts/download-interlis-libs.sh
-          cp ../research/research/gep01_qgis_fk_probe.py plugin/tests/qgis/
+          cp ../research/research/gep01_qgis_fk_probe.py ../research/research/gep01_qgis_desktop_probe.py plugin/tests/qgis/
           docker compose --profile qgis up --build -d
       - name: Initialize fresh database
         run: |
@@ -54,7 +54,10 @@ jobs:
       - name: Import upstream DSS fixture
         run: |
           docker compose exec -T qgis sh -c 'PYTHONPATH=/usr/src/plugin:/usr/share/qgis/python xvfb-run -a python3 -u /usr/src/plugin/tests/qgis/gep01_qgis_fk_probe.py import'
-      - name: Compare independent GUI processes
+      - name: Verify actual QGIS Desktop executable
+        run: |
+          docker compose exec -T qgis sh -c 'command -v qgis; xvfb-run -a qgis --help 2>&1 | head -100'
+      - name: Compare independent QGIS Desktop processes
         run: |
           mkdir -p "$RUNNER_TEMP/fk-results"
           summary="$RUNNER_TEMP/fk-results/status.tsv"
@@ -63,12 +66,13 @@ jobs:
           probe() {
             local name="$1" mode="$2" status done
             set +e
-            docker compose exec -T qgis sh -c "PYTHONPATH=/usr/src/plugin:/usr/share/qgis/python timeout -k 10s 180s xvfb-run -a python3 -u /usr/src/plugin/tests/qgis/gep01_qgis_fk_probe.py $mode" > "$RUNNER_TEMP/fk-results/$name.log" 2>&1
+            docker compose exec -T qgis sh -c "GEP01_MODE=$mode PYTHONUNBUFFERED=1 PYTHONPATH=/usr/src/plugin:/usr/share/qgis/python timeout -k 10s 180s xvfb-run -a qgis --nologo --noplugins --profiles-path /tmp/gep01-$name --code /usr/src/plugin/tests/qgis/gep01_qgis_desktop_probe.py" > "$RUNNER_TEMP/fk-results/$name.log" 2>&1
             status=$?
             set -e
             if grep -qx GUI_DONE "$RUNNER_TEMP/fk-results/$name.log"; then done=yes; else done=no; fi
             printf '%s\t%s\t%s\n' "$name" "$status" "$done" | tee -a "$summary"
-            tail -n 12 "$RUNNER_TEMP/fk-results/$name.log"
+            grep -E 'DESKTOP_READY|PROJECT_READ_START|PROJECT_LOADED|ATTRIBUTE_TABLE_|GUI_HEARTBEAT|GUI_DONE|Traceback|Error:|Fatal Python|Timeout' "$RUNNER_TEMP/fk-results/$name.log" | tail -n 30 || true
+            tail -n 8 "$RUNNER_TEMP/fk-results/$name.log"
           }
           sql 'SELECT obj_id, fk_next_special_building, fk_main_structure FROM tww_od.log_card ORDER BY obj_id'
           probe imported original
