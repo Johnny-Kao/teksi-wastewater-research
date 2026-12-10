@@ -27,10 +27,18 @@ jobs:
           path: upstream
           submodules: recursive
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: eb79aeadcb0a839b8a00e088547df25da8b0bb0d
+          path: legacy
+          submodules: recursive
+          persist-credentials: false
       - name: Initialize native PostgreSQL
         run: |
           cp .env.example .env
           cp ../research/research/test_gep02_topology.py ../research/research/gep02_hardening_probe.py datamodel/test/
+          cp ../research/research/gep02_upgrade_check.py datamodel/
           docker compose up -d db
           for i in $(seq 1 60); do
             if docker compose exec -T -e PGPASSWORD=postgres db psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT 1'; then break; fi
@@ -39,55 +47,34 @@ jobs:
           docker compose exec -T db dropdb -U postgres --if-exists tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Baseline native observation
+      - name: Baseline native observation and benchmark
         run: |
           docker compose run --rm -e GEP02_MODE=baseline -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
-      - name: Baseline benchmark
-        run: |
           docker compose run --rm -e GEP02_MODE=baseline -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs -k benchmark
-      - name: Apply candidate and install fresh schema
+      - name: Apply C-compatible candidate and install fresh schema
         run: |
-          python3 ../research/research/gep02_apply_candidate.py .
+          python3 ../research/research/gep02_apply_candidate.py . reuse_compat
           git diff --check
           git diff --stat
           docker compose exec -T db dropdb -U postgres tww
           docker compose exec -T db createdb -U postgres tww
           docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Candidate native regression
+      - name: C-compatible native regression and hardening
         run: |
-          docker compose run --rm -e GEP02_MODE=candidate -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
-      - name: Apply view-level alternative and install fresh schema
-        run: |
-          git restore datamodel/app/sql_functions plugin/teksi_wastewater/utils/database_utils.py
-          python3 ../research/research/gep02_apply_candidate.py . view
-          git diff --check
-          git diff --stat
-          docker compose exec -T db dropdb -U postgres tww
-          docker compose exec -T db createdb -U postgres tww
-          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: View-level candidate and full datamodel regression
-        run: |
-          docker compose run --rm -e GEP02_MODE=view -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
+          docker compose run --rm -e GEP02_MODE=reuse_compat -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
           docker compose run --rm -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel --ignore=datamodel/test/test_gep02_topology.py -q
-      - name: View candidate hardening
+          docker compose run --rm -e GEP02_MODE=reuse_compat -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs
+      - name: Real PUM upgrades with valid and cyclic legacy data
         run: |
-          docker compose run --rm -e GEP02_MODE=view -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs
-      - name: Apply candidate C and install fresh schema
-        run: |
-          git restore datamodel/app/sql_functions datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql plugin/teksi_wastewater/utils/database_utils.py
-          python3 ../research/research/gep02_apply_candidate.py . reuse
-          git diff --check
-          git diff --stat
-          docker compose exec -T db dropdb -U postgres tww
-          docker compose exec -T db createdb -U postgres tww
-          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
-      - name: Candidate C native regression
-        run: |
-          docker compose run --rm -e GEP02_MODE=reuse -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/test_gep02_topology.py -vs
-          docker compose run --rm -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel --ignore=datamodel/test/test_gep02_topology.py -q
-      - name: Candidate C hardening
-        run: |
-          docker compose run --rm -e GEP02_MODE=reuse -e PYTHONPATH=/pum/plugin --entrypoint pytest pum datamodel/test/gep02_hardening_probe.py -vs
+          for scenario in valid cycle; do
+            echo "UPGRADE SCENARIO $scenario"
+            docker compose exec -T db dropdb -U postgres tww
+            docker compose exec -T db createdb -U postgres tww
+            docker compose run --rm -v "$GITHUB_WORKSPACE/legacy:/legacy:ro" pum -p pg_tww -d /legacy/datamodel install -p SRID 2056
+            docker compose run --rm --entrypoint python pum datamodel/gep02_upgrade_check.py "seed-$scenario"
+            docker compose run --rm pum -p pg_tww -d datamodel upgrade -p SRID 2056
+            docker compose run --rm --entrypoint python pum datamodel/gep02_upgrade_check.py "verify-$scenario"
+          done
       - name: Database logs
         if: always()
-        run: docker compose logs --tail=60 db
+        run: docker compose logs --tail=100 db

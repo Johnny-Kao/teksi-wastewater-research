@@ -4,7 +4,7 @@ import sys
 
 root = Path(sys.argv[1])
 variant = sys.argv[2] if len(sys.argv) > 2 else 'entrypoints'
-assert variant in ('entrypoints', 'view', 'reuse')
+assert variant in ('entrypoints', 'view', 'reuse', 'reuse_compat')
 sql_dir = root / "datamodel/app/sql_functions"
 helper = """-- Every downstream chain in the GEP aggregation must end at NULL.
 CREATE OR REPLACE FUNCTION tww_app.log_card_unrooted_ids()
@@ -38,7 +38,7 @@ $$;
 """
 if variant == 'view':
     helper = helper.replace('RETURNS void LANGUAGE plpgsql AS $$', 'RETURNS boolean LANGUAGE plpgsql STABLE AS $$').replace('    END IF;\nEND;', '    END IF;\n    RETURN true;\nEND;')
-if variant == 'reuse':
+if variant in ('reuse', 'reuse_compat'):
     helper = helper[:helper.index("CREATE OR REPLACE FUNCTION tww_app.assert_log_card_topology()")] + """CREATE OR REPLACE FUNCTION tww_app.assert_log_card_topology(invalid_ids text)
 RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 BEGIN
@@ -50,6 +50,9 @@ BEGIN
 END;
 $$;
 """
+if variant == 'reuse_compat':
+    helper = helper.replace("USING ERRCODE = '23514';",
+                            "USING ERRCODE = '23514', CONSTRAINT = 'log_card_downstream_terminates';")
 (sql_dir / "log_card_topology.sql").write_text(helper)
 
 def replace(path, before, after):
@@ -90,6 +93,37 @@ else:
        END))
    WITH DATA;""", 1)
     path.write_text(text)
+if variant == 'reuse_compat':
+    # The rebuild must remain possible for legacy invalid data. Only the
+    # aggregate is unavailable until the user corrects the topology.
+    path = root / "datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql"
+    replace(path, "   WITH DATA;", "   WITH NO DATA;")
+    with path.open("a") as f:
+        f.write("""
+DO $$
+DECLARE
+    violated_constraint text;
+BEGIN
+    REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated;
+EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
+    IF violated_constraint IS DISTINCT FROM 'log_card_downstream_terminates' THEN
+        RAISE;
+    END IF;
+    RAISE WARNING 'GEP aggregate unavailable until log card topology is corrected: %', SQLERRM;
+END;
+$$;
+""")
+    # An unpopulated materialized view cannot be queried or refreshed
+    # concurrently. The existing nonconcurrent path can initialize it.
+    meta = sql_dir / "meta_functions.sql"
+    replace(meta, "SELECT schemaname, matviewname\n",
+            "SELECT schemaname, matviewname, ispopulated\n")
+    replace(meta, "            EXECUTE format('SELECT COUNT(*) FROM %I.%I', mv_record.schemaname, mv_record.matviewname) INTO cnt;",
+            """            cnt := 0;
+            IF mv_record.ispopulated THEN
+                EXECUTE format('SELECT COUNT(*) FROM %I.%I', mv_record.schemaname, mv_record.matviewname) INTO cnt;
+            END IF;""")
 checker = root / "plugin/teksi_wastewater/utils/database_utils.py"
 replace(checker, "            # Add other checks here",
         "            (\"log_card_topology\", self._check_log_card_topology),\n            # Add other checks here")

@@ -48,7 +48,7 @@ class TestHardening(fixtures.TestLogCardTopology):
                 }), flush=True)
 
     def test_recreate_existing_view(self):
-        if MODE not in ("view", "reuse"):
+        if MODE not in ("view", "reuse", "reuse_compat"):
             self.skipTest("view-level candidates only")
         a, b, c, d, totals = self.fixture()
         definition = Path("/pum/datamodel/app/view/gep_views/vw_catchment_area_totals_aggregated.sql").read_text()
@@ -60,6 +60,27 @@ class TestHardening(fixtures.TestLogCardTopology):
             recreate()
             self.assertEqual(self.population(totals[a]), 70)
         self.link(a, a)
+        if MODE == "reuse_compat":
+            with self.conn.transaction(force_rollback=True):
+                recreate()
+                populated = self.cursor().execute(
+                    "SELECT ispopulated FROM pg_matviews WHERE schemaname='tww_app' AND matviewname='vw_catchment_area_totals_aggregated'"
+                ).fetchone()[0]
+                self.assertFalse(populated)
+                with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState):
+                    with self.conn.transaction():
+                        self.population(totals[a])
+                self.assertEqual(self.select("log_card", a, schema="tww_od")["fk_next_special_building"], a)
+                with self.assertRaisesRegex(psycopg.Error, "Log card downstream chains do not terminate"):
+                    with self.conn.transaction():
+                        self.cursor().execute("SELECT tww_app.refresh_materialized_views('tww_app','vw_catchment_area_totals_aggregated')")
+                self.link(a, None)
+                self.cursor().execute("SELECT tww_app.refresh_materialized_views('tww_app','vw_catchment_area_totals_aggregated')")
+                self.assertEqual(self.population(totals[a]), 70)
+                self.assertEqual(self.population(totals[c]), 30)
+                print("LEGACY_REBUILD preserved_input=yes unpopulated=yes recovery=yes", flush=True)
+            self.assertEqual(self.population(totals[a]), 70)
+            return
         try:
             with self.conn.transaction(force_rollback=True):
                 recreate()
@@ -72,7 +93,7 @@ class TestHardening(fixtures.TestLogCardTopology):
         self.assertEqual(self.select("log_card", a, schema="tww_od")["fk_next_special_building"], a)
 
     def test_empty_aggregation(self):
-        if MODE not in ("view", "reuse"):
+        if MODE not in ("view", "reuse", "reuse_compat"):
             self.skipTest("view-level candidates only")
         a, _ = self.make_log_card("No totals", 2603000)
         self.link(a, a)
@@ -84,10 +105,10 @@ class TestHardening(fixtures.TestLogCardTopology):
             self.assertIn("Log card downstream chains do not terminate", str(exc))
             print("EMPTY_AGGREGATION BLOCKED", flush=True)
         else:
-            print("EMPTY_AGGREGATION ALLOWED", flush=True)
+            self.fail("Invalid topology not rejected when no totals exist")
 
     def test_z_overlapping_transactions(self):
-        if MODE not in ("view", "reuse"):
+        if MODE not in ("view", "reuse", "reuse_compat"):
             self.skipTest("view-level candidates only")
         a, b, c, d, totals = self.fixture()
         self.conn.commit()

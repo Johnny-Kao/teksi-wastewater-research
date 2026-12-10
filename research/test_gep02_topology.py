@@ -73,7 +73,7 @@ class TestLogCardTopology(upstream.TestCatchmentAreaTotals):
                 "SELECT tww_app.update_catchment_area_totals(NULL, true)",
                 "SELECT tww_app.refresh_materialized_views('tww_app','vw_catchment_area_totals_aggregated')",
             ]
-            if os.environ["GEP02_MODE"] in ("view", "reuse"):
+            if os.environ["GEP02_MODE"] in ("view", "reuse", "reuse_compat"):
                 queries.extend([
                     "REFRESH MATERIALIZED VIEW tww_app.vw_catchment_area_totals_aggregated",
                     "REFRESH MATERIALIZED VIEW CONCURRENTLY tww_app.vw_catchment_area_totals_aggregated",
