@@ -95,17 +95,25 @@ class TestPartialExportInventory(TestInterlis):
                         })
             # Cross-check each detected relationship using the real PostgreSQL
             # constraint, in its own savepoint so one failure cannot mask others.
+            print("PARTIAL_EXPORT_ANTI_JOIN", label, json.dumps(report, default=str), flush=True)
             for item in report["violations"]:
                 constraint = qualified(schema, item["constraint"])
+                # Use the same Core connection for both SAVEPOINT and query.
+                # Session.begin_nested() creates its savepoint lazily and a
+                # direct connection call may bypass that ORM transaction.
+                savepoint = connection.begin_nested()
                 try:
-                    with session.begin_nested():
-                        connection.exec_driver_sql(f"SET CONSTRAINTS {constraint} IMMEDIATE")
+                    connection.exec_driver_sql(f"SET CONSTRAINTS {constraint} IMMEDIATE")
                 except IntegrityError as exc:
                     actual = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
                     item["native_constraint"] = actual
                     assert actual == item["constraint"], (actual, item)
                 else:
                     raise AssertionError(f"FK inventory disagrees with PostgreSQL: {item}")
+                finally:
+                    savepoint.rollback()
+                assert connection.exec_driver_sql("SELECT 1").scalar() == 1
+                print("PARTIAL_EXPORT_NATIVE_FK", label, actual, flush=True)
             # ili2pg stores the transfer ID on a mapped parent table.
             # Let the existing ORM resolve the joined inheritance instead
             # of assuming the physical catchment table owns t_ili_tid.
