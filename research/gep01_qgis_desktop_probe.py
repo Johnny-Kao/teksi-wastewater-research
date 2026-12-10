@@ -14,7 +14,7 @@ MODE = os.environ.get("GEP01_MODE", "original")
 PROJECT = "/usr/src/project/teksi_wastewater.qgs"
 STATE = {}
 faulthandler.enable()
-faulthandler.dump_traceback_later(60, repeat=True)
+faulthandler.dump_traceback_later(20, repeat=True)
 
 
 def log(*args):
@@ -56,14 +56,13 @@ def begin():
     elif MODE == "both-text":
         for i in (idx, main_idx):
             layer.setEditorWidgetSetup(i, QgsEditorWidgetSetup("TextEdit", {}))
-    # Ensure both relation fields are visible for actual rendering.
-    config = layer.attributeTableConfig()
-    cols = config.columns()
-    for col in cols:
-        if col.name in ("fk_next_special_building", "fk_main_structure"):
-            col.hidden = False
-    config.setColumns(cols)
-    layer.setAttributeTableConfig(config)
+    elif MODE in ("all-text", "non-fk-text"):
+        for i, field in enumerate(layer.fields()):
+            if MODE == "non-fk-text" and field.name() in ("fk_next_special_building", "fk_main_structure"):
+                continue
+            layer.setEditorWidgetSetup(i, QgsEditorWidgetSetup("TextEdit", {}))
+    log("LAYER_FIELDS", [(i, f.name(), layer.editorWidgetSetup(i).type()) for i, f in enumerate(layer.fields())])
+    log("COLUMN_CONFIG", [(c.name, c.hidden) for c in layer.attributeTableConfig().columns()])
     iface.setActiveLayer(layer)
     STATE["layer"] = layer
     QTimer.singleShot(500, open_table)
@@ -89,14 +88,14 @@ def inspect_table():
     tables = [t for t in dialog.findChildren(QTableView)
               if t.model() is not None and t.model().rowCount() == 6]
     assert tables, "No attribute table with six fixture rows"
-    table = max(tables, key=lambda t: t.model().columnCount())
+    for t in tables:
+        log("TABLE_CANDIDATE", t.objectName(), t.isVisible(), type(t.model()).__name__)
+    table = max(tables, key=lambda t: (t.isVisible(), t.model().columnCount()))
     model = table.model()
-    log("TABLE", model.rowCount(), model.columnCount())
-    for row in range(model.rowCount()):
-        for col in range(model.columnCount()):
-            value = model.data(model.index(row, col), Qt.ItemDataRole.DisplayRole)
-            log("CELL", row, col, value)
+    headers = [str(model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)) for c in range(model.columnCount())]
+    log("TABLE", model.rowCount(), model.columnCount(), headers)
     STATE["table"] = table
+    STATE["headers"] = headers
     STATE["ticks"] = 0
     QTimer.singleShot(200, heartbeat)
 
@@ -108,13 +107,43 @@ def heartbeat():
     dialog = STATE["dialog"]
     dialog.resize(1200 + (t % 2) * 200, 700 + (t % 2) * 100)
     log("GUI_HEARTBEAT", t)
+    if t == 2:
+        table = STATE["table"]
+        table.horizontalScrollBar().setValue(table.horizontalScrollBar().maximum())
+        log("GUI_SCROLL_RIGHT")
+    if t == 4:
+        STATE["table"].horizontalScrollBar().setValue(0)
+        log("GUI_SCROLL_LEFT")
     if t < 10:
         QTimer.singleShot(300, heartbeat)
     else:
-        log("GUI_DONE")
-        # Each scenario runs in an isolated desktop process. Do not let
-        # unrelated project-save dialogs or shutdown hooks alter its result.
-        os._exit(0)
+        log("GUI_RESPONSIVE")
+        QTimer.singleShot(100, probe_cells)
+
+
+@guarded
+def probe_cells():
+    # Manual model access is a distinct diagnostic, never a proxy for whether
+    # the actual GUI is responsive. Record the field BEFORE each access.
+    table = STATE["table"]
+    model = table.model()
+    headers = STATE["headers"]
+    targets = ("fk_next_special_building", "fk_main_structure")
+    indices = [i for i, h in enumerate(headers) if h in targets]
+    assert len(indices) == 2, headers
+    for col in indices:
+        for row in range(model.rowCount()):
+            log("FK_CELL_START", row, col, headers[col])
+            value = model.data(model.index(row, col), Qt.ItemDataRole.DisplayRole)
+            log("FK_CELL_DONE", row, col, headers[col], value)
+    log("FK_DONE")
+    if MODE == "full-scan":
+        for col in range(model.columnCount()):
+            log("CELL_START", 0, col, headers[col])
+            value = model.data(model.index(0, col), Qt.ItemDataRole.DisplayRole)
+            log("CELL_DONE", 0, col, headers[col], value)
+    log("GUI_DONE")
+    os._exit(0)
 
 
 QTimer.singleShot(1000, begin)
