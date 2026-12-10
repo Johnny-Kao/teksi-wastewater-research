@@ -2,6 +2,7 @@ import json
 
 from geoalchemy2.functions import ST_Force2D, ST_GeomFromGeoJSON
 from sqlalchemy import and_, nullslast, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
@@ -95,9 +96,23 @@ class InterlisExporterToIntermediateSchema:
             raise exception
 
     def _check_export_dependencies(self):
-        """Check actual mapped DSS references, not just the selected network IDs."""
+        """Use the native constraints; diagnose missing references only on failure."""
+        self.abwasser_session.flush()
+        connection = self.abwasser_session.connection()
+        try:
+            with connection.begin_nested():
+                connection.exec_driver_sql("SET CONSTRAINTS ALL IMMEDIATE")
+        except IntegrityError as error:
+            if getattr(error.orig, "pgcode", None) != "23503":
+                raise
+            # The savepoint restores the mapped rows and deferred constraints.
+            self._diagnose_export_dependencies()
+            # Preserve the original error if diagnostics found no missing rows.
+            raise
+
+    def _diagnose_export_dependencies(self):
+        """Report actual mapped DSS references, not just selected network IDs."""
         session = self.abwasser_session
-        session.flush()
         metadata = self.model_classes_interlis.baseclass.__table__.metadata
         source_ids = self.tid_maker.source_ids_by_tid()
         problems = []
