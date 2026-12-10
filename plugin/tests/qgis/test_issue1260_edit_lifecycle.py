@@ -2,8 +2,25 @@
 import pytest
 from qgis.core import Qgis, QgsApplication, QgsFeatureRequest, QgsProject, QgsVectorLayer
 
-from test_issue1260_split_research import qgis_app, MODES
+from qgis.testing import start_app
 from teksi_wastewater.utils.database_utils import DatabaseUtils
+
+MODES = [
+    Qgis.TransactionMode.Disabled,
+    Qgis.TransactionMode.AutomaticGroups,
+    Qgis.TransactionMode.BufferedGroups,
+]
+
+
+@pytest.fixture(scope="session")
+def qgis_app():
+    app = start_app()
+    config = DatabaseUtils.databaseConfig
+    config.PGHOST, config.PGDATABASE = "db", "tww"
+    config.PGUSER, config.PGPASS, config.PGPORT = "postgres", "postgres", "5432"
+    print("QGIS", Qgis.QGIS_VERSION, "DATABASE",
+          DatabaseUtils.fetchone("SELECT version(), postgis_full_version()"), flush=True)
+    return app
 
 
 @pytest.fixture(scope="module")
