@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from qgis.PyQt.QtXml import QDomDocument
-from qgis.core import QgsProject, QgsReadWriteContext, QgsVariantUtils, QgsVectorLayer
+from qgis.core import QgsDataSourceUri, QgsProject, QgsVariantUtils, QgsVectorLayer
 from qgis.testing import start_app
 
 app = start_app()
@@ -16,10 +16,18 @@ element = next(
 )
 doc = QDomDocument()
 doc.setContent(ET.tostring(element, encoding="unicode"))
-context = QgsReadWriteContext()
-layer = QgsVectorLayer()
-layer.readXml(doc.documentElement(), context)
+# readXml() decodes derived-layer settings; readLayerXml() also restores
+# the source and provider, as the real QgsProject loading path does.
+control = QgsVectorLayer(element.findtext("datasource"), "provider control", "postgres")
+assert control.isValid(), control.error().message()
+project = QgsProject.instance()
+project.setFileName(str(path))
+assert project.readLayer(doc.documentElement()), "QgsProject.readLayer failed"
+layer = project.mapLayer(element.findtext("id"))
+assert layer is not None
 assert layer.isValid(), layer.error().message()
+uri = QgsDataSourceUri(layer.source())
+assert (uri.schema(), uri.table(), uri.keyColumn()) == ("tww_app", name, "obj_id")
 assert layer.providerType() == "postgres"
 fields = layer.fields()
 index = fields.indexFromName("topology_valid")

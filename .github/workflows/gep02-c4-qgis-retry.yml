@@ -1,0 +1,57 @@
+name: GEP-02 C4 QGIS exact-head retry
+on:
+  push:
+    branches: [research/gep02-c4-qgis-retry]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PGSERVICE: pg_tww
+  DB_NAME: tww
+  STAGING_HEAD: d46819acd077df3dd4c3a063c14399ca3a3151f9
+jobs:
+  qgis-field:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, latest]
+    env:
+      QGIS_TEST_VERSION: ${{ matrix.qgis }}
+      COMPOSE_PROFILES: qgis
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: research
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: d46819acd077df3dd4c3a063c14399ca3a3151f9
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Initialize exact QGIS and database
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Check shipped maplayer with invalid and recovered real data
+        run: |
+          probe() { docker compose run --rm -e PYTHONPATH=/pum -v "$GITHUB_WORKSPACE/research/research:/research:ro" --entrypoint python pum /research/gep02_restore_safe_probe.py "$@"; }
+          cp ../research/research/gep02_c4_qgis_probe.py plugin/tests/qgis/
+          probe seed-cycle
+          docker compose exec -T qgis sh -c 'xvfb-run python3 /usr/src/plugin/tests/qgis/gep02_c4_qgis_probe.py cycle'
+          probe exercise
+          docker compose exec -T qgis sh -c 'xvfb-run python3 /usr/src/plugin/tests/qgis/gep02_c4_qgis_probe.py valid'
+      - name: Database logs
+        if: always()
+        run: docker compose logs --tail=100 db
