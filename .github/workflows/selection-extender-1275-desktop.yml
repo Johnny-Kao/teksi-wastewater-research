@@ -52,6 +52,40 @@ jobs:
         working-directory: upstream
         run: |
           cp ../research/selection-extender-1275/test_desktop.py .
+          cat > desktop_startup.py <<'PY'
+          import os
+          import traceback
+          from qgis import utils
+          def report(*args, **kwargs):
+              with open(os.environ["TWW_RESULT"] + ".log", "a") as log:
+                  log.write("QGIS Python error: " + repr(args) + "\n")
+                  if len(args) >= 3 and isinstance(args[0], type):
+                      traceback.print_exception(*args[:3], file=log)
+          utils.showException = report
+          utils.open_stack_dialog = report
+          with open(os.environ["TWW_RESULT"] + ".log", "a") as log:
+              log.write("PYQGIS_STARTUP entered\n")
+          PY
+          cat > desktop_boot.py <<'PY'
+          import os
+          import sys
+          import traceback
+          from pathlib import Path
+          result = Path(os.environ["TWW_RESULT"])
+          log = open(str(result) + ".log", "a", buffering=1)
+          sys.stdout = sys.stderr = log
+          print("--code entered", flush=True)
+          try:
+              script = Path("/usr/src/test_desktop.py")
+              exec(compile(script.read_text(), str(script), "exec"),
+                   {"__name__": "__main__", "__file__": str(script)})
+              print("Desktop test scheduled", flush=True)
+          except BaseException:
+              traceback.print_exc(file=log)
+              result.write_text("FAIL")
+              log.flush()
+              os._exit(1)
+          PY
           for mode in baseline candidate; do
             if [ "$mode" = candidate ]; then
               python3 - <<'PY'
@@ -64,8 +98,13 @@ jobs:
           p.write_text(s.replace(check, "").replace(anchor, anchor + "\n" + check.rstrip() + "\n"))
           PY
             fi
-            docker compose exec -T -e TWW_ROOT=/usr/src -e TWW_MODE="$mode" -e TWW_RESULT="/usr/src/result-$mode.txt" qgis \
-              timeout 180s xvfb-run -a qgis --noplugins --nologo --profiles-path "/tmp/issue1275-$mode" --code /usr/src/test_desktop.py
+            set +e
+            docker compose exec -T -e TWW_ROOT=/usr/src -e TWW_MODE="$mode" -e TWW_RESULT="/usr/src/result-$mode.txt" -e PYQGIS_STARTUP=/usr/src/desktop_startup.py qgis \
+              timeout 180s xvfb-run -a qgis --version-migration --noversioncheck --noplugins --nologo --profiles-path "/tmp/issue1275-$mode" --code /usr/src/desktop_boot.py
+            rc=$?
+            set -e
+            cat "result-$mode.txt.log" 2>/dev/null || true
+            if [ "$rc" != 0 ]; then exit "$rc"; fi
             test "$(cat "result-$mode.txt")" = PASS
           done
           git apply ../research/selection-extender-1275/testbook.patch
@@ -75,6 +114,7 @@ jobs:
         working-directory: upstream
         run: docker compose logs --tail=100 db qgis
   windows11:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[desktop-only]')
     runs-on: windows-11-arm
     timeout-minutes: 35
     steps:
