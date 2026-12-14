@@ -1,0 +1,90 @@
+name: Research B INTERLIS scale context compatibility
+on:
+  push:
+    branches: [research/interlis-translation-1066]
+    paths:
+      - 'research/interlis-scale-context-fix/**'
+      - '.github/workflows/interlis-scale-context-fix.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extraction:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare production extraction tool message keys
+        run: |
+          pip install 'qgis-plugin-ci[pyqt]>=2.8.6'
+          pip show qgis-plugin-ci PyQt6
+          mkdir -p /tmp/tww-source-catalog
+          pylupdate6 --no-obsolete --ts /tmp/tww-source-catalog/baseline.ts upstream/plugin/teksi_wastewater
+          python research/interlis-scale-context-fix/test_scale_context.py patch upstream/plugin/teksi_wastewater
+          pylupdate6 --no-obsolete --ts /tmp/tww-source-catalog/candidate.ts upstream/plugin/teksi_wastewater
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          def keys(name):
+              root = ET.parse(Path("/tmp/tww-source-catalog") / f"{name}.ts")
+              return {(c.findtext("name"), m.findtext("source"), m.findtext("comment")) for c in root.findall("context") for m in c.findall("message")}
+          a, b = keys("baseline"), keys("candidate")
+          print("BASELINE KEYS:", len(a), "CANDIDATE KEYS:", len(b))
+          print("REMOVED:", sorted(map(str, a-b)))
+          print("ADDED:", sorted(map(str, b-a)))
+          for source in ("Leitungskataster", "Werkplan 1:250", "Werkplan 1:500", "Uebersichtsplan 1:10000", "Uebersichtsplan 1:5000", "Uebersichtsplan 1:2000"):
+              found = [(c,s,d) for c,s,d in b if s == source]
+              print("SCALE KEY", found)
+              assert ("@default", source, None) in b, source
+          assert a == b, "Translation keys changed"
+          print("EXACT TRANSLATION KEY PRESERVATION PASS")
+          PY
+  gui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, 4.4-resolute]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          persist-credentials: false
+      - name: Retrieve exact released catalogs
+        run: |
+          tag=2027.0.0rc5
+          curl -fL --retry 3 "https://github.com/teksi/wastewater/releases/download/$tag/teksi_wastewater.$tag.zip" -o /tmp/teksi.zip
+          mkdir -p /tmp/teksi
+          unzip -q /tmp/teksi.zip -d /tmp/teksi
+          mkdir -p upstream/plugin/teksi_wastewater/i18n
+          cp /tmp/teksi/teksi_wastewater/i18n/*.qm upstream/plugin/teksi_wastewater/i18n/
+          cp -a upstream/plugin baseline-plugin
+          python3 research/interlis-scale-context-fix/test_scale_context.py patch upstream/plugin/teksi_wastewater
+      - name: Baseline and candidate on actual QGIS GUI and catalog
+        run: |
+          docker run --rm -e QT_QPA_PLATFORM=offscreen \
+            -v "$GITHUB_WORKSPACE:/work:ro" qgis/qgis:${{ matrix.qgis }} /bin/bash -ec '
+              apt-get update -qq
+              apt-get install -y -qq python3-networkx python3-requests python3-psycopg2 python3-sqlalchemy python3-geoalchemy2
+              for locale in fr_CH fr_FR de_CH it_CH en_US; do
+                python3 /work/research/interlis-scale-context-fix/test_scale_context.py baseline /work/baseline-plugin/teksi_wastewater "$locale"
+                python3 /work/research/interlis-scale-context-fix/test_scale_context.py candidate /work/upstream/plugin/teksi_wastewater "$locale"
+              done
+            '
