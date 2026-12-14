@@ -51,7 +51,7 @@ def tr(self, text):
 """).body
     module = ast.fix_missing_locations(ast.Module(body=[required, manager_class, cls], type_ignores=[]))
     import os
-    env = dict(os=os, QIcon=QIcon, QAction=QAction, QToolBar=QToolBar,
+    env = dict(os=os, Mock=Mock, QIcon=QIcon, QAction=QAction, QToolBar=QToolBar,
                QgsApplication=StubApplication, QgsProject=QgsProject,
                plugin_root_path=lambda: str(source_path.parent),
                TwwGraphManager=Mock(), TwwTreeMapTool=Mock(),
@@ -117,11 +117,16 @@ def run_case(code, case):
             return check_state(plugin, True)
         raise AssertionError(case)
     finally:
-        project.layersAdded.disconnect(plugin._on_layers_added)
-        project.readProject.disconnect(plugin._check_tww_layers)
-        project.cleared.disconnect(plugin._on_project_cleared)
+        for signal, callback in ((project.layersAdded, plugin._on_layers_added),
+                                 (project.readProject, plugin._check_tww_layers),
+                                 (project.cleared, plugin._on_project_cleared)):
+            try:
+                signal.disconnect(callback)
+            except TypeError:
+                pass
         project.clear()
-        plugin.toolbar.deleteLater()
+        if isinstance(plugin.toolbar, QToolBar):
+            plugin.toolbar.deleteLater()
         window.deleteLater()
         app.processEvents()
 
