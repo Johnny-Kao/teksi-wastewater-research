@@ -1,0 +1,50 @@
+name: T3 INTERLIS Python 3.14 CLI transport retry
+on:
+  push:
+    branches: [research/interlis-partial-python314]
+    paths: ['.github/workflows/t3-interlis-python314-cli-retry.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: staging
+    env:
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Native CLI setup and tests
+        run: |
+          test "$(git rev-parse HEAD)" = 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          cp .env.example .env
+          pip install pytest -r plugin/teksi_wastewater/requirements.txt
+          for attempt in 1 2 3; do
+            rm -f ilivalidator-1.15.0.zip
+            if timeout 120s bash ./plugin/scripts/download-interlis-libs.sh; then
+              break
+            fi
+            test "$attempt" != 3
+            sleep 10
+          done
+          test -s plugin/teksi_wastewater/interlis/bin/ilivalidator-1.15.0.jar
+          docker compose up db qgis -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          PYTHONPATH="$PWD" pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db
