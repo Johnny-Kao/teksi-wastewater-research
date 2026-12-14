@@ -1,7 +1,6 @@
 """Verify B independently: preserve existing catalog keys and actual GUI labels."""
 import argparse
 import ast
-import re
 import sys
 from pathlib import Path
 
@@ -42,7 +41,8 @@ from teksi_wastewater.interlis.processing_algs.extractlabels_interlis import Ext
 from teksi_wastewater.interlis.gui.interlis_export_settings_dialog import InterlisExportSettingsDialog
 
 catalog = QTranslator()
-assert catalog.load(str(args.root / "i18n" / ("tww-plugin_" + args.locale)))
+loaded = catalog.load(str(args.root / "i18n" / ("tww-plugin_" + args.locale)))
+assert loaded == (not args.locale.startswith("en")), (args.locale, loaded)
 expected = [QCoreApplication.translate("@default", text) for text in sources]
 if args.locale.startswith("fr"):
     assert all(src != text for src, text in zip(sources, expected)), expected
