@@ -1,0 +1,186 @@
+name: T3 INTERLIS scale context exact staging
+on:
+  push:
+    branches: [research/interlis-translation-1066]
+    paths: ['.github/workflows/t3-interlis-scale-translation-1066.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qgis:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, 4.4-resolute, latest]
+    defaults:
+      run:
+        working-directory: staging
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis }}
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify exact submission HEAD
+        run: test "$(git rev-parse HEAD)" = 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+      - name: Build upstream test environment
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native regression RED on upstream code
+        run: |
+          src=plugin/teksi_wastewater/interlis/processing_algs/extractlabels_interlis.py
+          saved=$(mktemp)
+          cp "$src" "$saved"
+          trap 'cp "$saved" "$src"; rm -f "$saved"' EXIT
+          git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:"$src" > "$src"
+          set +e
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis_scale_translation.py -v -c /usr/src/plugin/pytest.ini" > /tmp/b-red.log 2>&1
+          status=$?
+          set -e
+          cat /tmp/b-red.log
+          test "$status" = 1
+          grep -F 'assert [label for _, label, _ in scales]' /tmp/b-red.log
+      - name: Verify exact candidate restored and native regression GREEN
+        run: |
+          git diff --exit-code
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis_scale_translation.py -v -c /usr/src/plugin/pytest.ini"
+      - name: Native QGIS suite except DSS
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis -k 'not test_dss_dataset_import_export' -v -c /usr/src/plugin/pytest.ini"
+      - name: Reset database
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native DSS test
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini"
+      - name: Real released translation catalogs on exact staging GUI
+        run: |
+          tag=2027.0.0rc5
+          curl -fL --retry 3 "https://github.com/teksi/wastewater/releases/download/$tag/teksi_wastewater.$tag.zip" -o /tmp/teksi.zip
+          mkdir -p /tmp/teksi
+          unzip -q /tmp/teksi.zip -d /tmp/teksi
+          mkdir -p plugin/teksi_wastewater/i18n
+          cp /tmp/teksi/teksi_wastewater/i18n/*.qm plugin/teksi_wastewater/i18n/
+          cp ../research/interlis-scale-context-fix/test_scale_context.py .
+          for locale in fr_CH fr_FR de_CH it_CH en_US; do
+            docker compose exec -T qgis xvfb-run -a python3 /usr/src/test_scale_context.py candidate /usr/src/plugin/teksi_wastewater "$locale"
+          done
+          git diff --exit-code
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db qgis
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: staging
+    env:
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Native CLI setup and tests
+        run: |
+          test "$(git rev-parse HEAD)" = 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+          cp .env.example .env
+          pip install pytest -r plugin/teksi_wastewater/requirements.txt
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose up db qgis -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          PYTHONPATH="$PWD" pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db
+  qc:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+          path: staging
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact HEAD and clean diff
+        run: |
+          test "$(git rev-parse HEAD)" = 8cd73cb92f476f8f4c6c7c37e0c1b32da8a548c6
+          test "$(git rev-list --count 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD)" = 2
+          git diff --check 731ce6ae2caff045ac461725b0a9cfdf04b42535 HEAD
+          git log --oneline 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD
+          git diff --stat 731ce6ae2caff045ac461725b0a9cfdf04b42535 HEAD
+          pip install pre-commit
+          pre-commit run --files plugin/teksi_wastewater/interlis/processing_algs/extractlabels_interlis.py plugin/tests/qgis/test_interlis_scale_translation.py
+          git diff --exit-code
+      - name: Actual release extractor key equivalence
+        run: |
+          pip install qgis-plugin-ci==2.11.1
+          mkdir -p baseline-catalog candidate-catalog
+          git archive 731ce6ae2caff045ac461725b0a9cfdf04b42535 plugin/teksi_wastewater | tar -x -C baseline-catalog
+          git archive HEAD plugin/teksi_wastewater | tar -x -C candidate-catalog
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from types import SimpleNamespace
+          from qgispluginci.translation import Translation
+          def extract(root):
+              plugin = Path(root) / "plugin/teksi_wastewater"
+              file = plugin / "i18n/tww-plugin_en.ts"
+              file.parent.mkdir(parents=True, exist_ok=True)
+              obj = SimpleNamespace(parameters=SimpleNamespace(plugin_path=str(plugin), plugin_name="teksi_wastewater", pylupdate5_path="pylupdate5"), ts_file=str(file))
+              Translation.update_strings(obj)
+              tree = ET.parse(file)
+              return {(c.findtext("name"), m.findtext("source"), m.findtext("comment")) for c in tree.findall("context") for m in c.findall("message")}
+          a, b = extract("baseline-catalog"), extract("candidate-catalog")
+          print("BASELINE KEYS:", len(a), "CANDIDATE KEYS:", len(b))
+          print("REMOVED:", sorted(map(str, a-b)), "ADDED:", sorted(map(str, b-a)))
+          assert a == b
+          assert len(b) == 308
+          print("EXACT TRANSLATION KEY PRESERVATION PASS")
+          PY
+          rm -rf baseline-catalog candidate-catalog
+      - name: Package without Transifex credentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qtbase5-dev qttools5-dev-tools
+          pip install 'qgis-plugin-ci>=2.8.6'
+          ./plugin/scripts/download-interlis-libs.sh
+          qgis-plugin-ci -v --no-validation package 0.0.0 --allow-uncommitted-changes --asset-path plugin/teksi_wastewater/interlis/bin
+          test -s plugin/teksi_wastewater.0.0.0.zip
