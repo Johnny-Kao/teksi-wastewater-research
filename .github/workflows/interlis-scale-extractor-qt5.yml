@@ -1,0 +1,59 @@
+name: Research B deployed translation extractor exact keys
+on:
+  push:
+    branches: [research/interlis-translation-1066]
+    paths: ['.github/workflows/interlis-scale-extractor-qt5.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extraction:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use installed production version and actual update_strings implementation without Transifex
+        run: |
+          pip install qgis-plugin-ci==2.11.1
+          command -v pylupdate5
+          mkdir -p upstream/plugin/teksi_wastewater/i18n
+          python - <<'PY'
+          import importlib.metadata
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from types import SimpleNamespace
+          from qgispluginci.translation import Translation
+          print("qgis-plugin-ci", importlib.metadata.version("qgis-plugin-ci"))
+          plugin = Path("upstream/plugin/teksi_wastewater")
+          def extract(name):
+              file = plugin / "i18n" / f"{name}.ts"
+              obj = SimpleNamespace(parameters=SimpleNamespace(
+                  plugin_path=str(plugin), plugin_name="teksi_wastewater",
+                  pylupdate5_path="pylupdate5"), ts_file=str(file))
+              Translation.update_strings(obj)
+              root = ET.parse(file)
+              return {(c.findtext("name"), m.findtext("source"), m.findtext("comment")) for c in root.findall("context") for m in c.findall("message")}
+          a = extract("baseline")
+          subprocess.run(["python", "research/interlis-scale-context-fix/test_scale_context.py", "patch", str(plugin)], check=True)
+          b = extract("candidate")
+          print("BASELINE KEYS:", len(a), "CANDIDATE KEYS:", len(b))
+          print("REMOVED:", sorted(map(str, a-b)))
+          print("ADDED:", sorted(map(str, b-a)))
+          for source in ("Leitungskataster", "Werkplan 1:250", "Werkplan 1:500", "Uebersichtsplan 1:10000", "Uebersichtsplan 1:5000", "Uebersichtsplan 1:2000"):
+              print("SCALE KEY", [(c,s,d) for c,s,d in b if s == source])
+              assert ("@default", source, None) in b, source
+          assert a == b, "Translation keys changed"
+          print("EXACT TRANSLATION KEY PRESERVATION PASS")
+          PY
