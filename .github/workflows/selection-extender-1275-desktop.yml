@@ -1,0 +1,107 @@
+name: Issue 1275 desktop and Windows verification
+on:
+  push:
+    branches: [research/selection-extender-1275]
+    paths:
+      - '.github/workflows/selection-extender-1275-desktop.yml'
+      - 'research/selection-extender-1275/test_desktop.py'
+      - 'research/selection-extender-1275/testbook.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: 4.4-resolute
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify testbook patch
+        run: git -C upstream apply --check ../research/selection-extender-1275/testbook.patch
+      - name: Setup upstream QGIS and database
+        working-directory: upstream
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose exec -T qgis sh -c 'apt-get update && apt-get install -y python3-networkx python3-requests python3-psycopg2 python3-sqlalchemy python3-geoalchemy2'
+          docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d tww <<'SQL'
+          CREATE TABLE public.issue1275_structure (id integer PRIMARY KEY, wn_obj_id text, geom geometry(Point,2056));
+          INSERT INTO public.issue1275_structure VALUES
+            (1,'n1',ST_SetSRID(ST_MakePoint(2600000,1200000),2056)),
+            (2,'n2',ST_SetSRID(ST_MakePoint(2600001,1200001),2056)),
+            (3,'other',ST_SetSRID(ST_MakePoint(2600002,1200002),2056));
+          SQL
+      - name: Run baseline then minimal candidate in real QGIS desktop
+        working-directory: upstream
+        run: |
+          cp ../research/selection-extender-1275/test_desktop.py .
+          for mode in baseline candidate; do
+            if [ "$mode" = candidate ]; then
+              python3 - <<'PY'
+          from pathlib import Path
+          p = Path("plugin/teksi_wastewater/teksi_wastewater_plugin.py")
+          s = p.read_text()
+          check = "        # Handle the case where a project is already open when the plugin loads\n        self._check_tww_layers()\n\n"
+          anchor = "        self.selectionExtenderController = TwwSelectionExtender(self.iface)\n"
+          assert s.count(check) == s.count(anchor) == 1
+          p.write_text(s.replace(check, "").replace(anchor, anchor + "\n" + check.rstrip() + "\n"))
+          PY
+            fi
+            docker compose exec -T -e TWW_ROOT=/usr/src -e TWW_MODE="$mode" -e TWW_RESULT="/usr/src/result-$mode.txt" qgis \
+              timeout 180s xvfb-run -a qgis --noplugins --nologo --profiles-path "/tmp/issue1275-$mode" --code /usr/src/test_desktop.py
+            test "$(cat "result-$mode.txt")" = PASS
+          done
+          git apply ../research/selection-extender-1275/testbook.patch
+          git diff --check
+      - name: Diagnostics
+        if: always()
+        working-directory: upstream
+        run: docker compose logs --tail=100 db qgis
+  windows11:
+    runs-on: windows-11-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: teksi/wastewater
+          ref: 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          path: upstream
+          persist-credentials: false
+      - name: Install official QGIS 4.4.0 x64 under Windows 11 ARM emulation
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+          $msi = Join-Path $env:RUNNER_TEMP 'qgis.msi'
+          curl.exe --fail --location --retry 3 --output $msi https://download.qgis.org/downloads/QGIS-OSGeo4W-4.4.0-1.msi
+          if ($LASTEXITCODE -ne 0) { throw 'QGIS download failed' }
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /l*v `"$env:RUNNER_TEMP\qgis-install.log`"" -Wait -PassThru
+          if ($proc.ExitCode -notin @(0,3010)) { Get-Content "$env:RUNNER_TEMP\qgis-install.log" -Tail 100; throw "MSI exit $($proc.ExitCode)" }
+      - name: Run real QGIS and Qt lifecycle regression
+        shell: pwsh
+        run: |
+          $roots = @(Get-ChildItem 'C:\Program Files' -Directory -Filter 'QGIS*')
+          $launcher = $roots | ForEach-Object { Get-ChildItem $_.FullName -Recurse -File -Filter 'python-qgis.bat' -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if (-not $launcher) { throw 'QGIS Python launcher not found' }
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          & $launcher.FullName "$env:GITHUB_WORKSPACE\research\selection-extender-1275\test_qgis_lifecycle.py" "$env:GITHUB_WORKSPACE\upstream"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
