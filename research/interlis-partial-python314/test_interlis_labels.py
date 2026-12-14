@@ -54,6 +54,18 @@ assert registry.addProvider(provider)
 assert registry.algorithmById("native:extractlabels") is not None
 assert registry.algorithmById("tww:extractlabels_interlis") is not None
 
+# Match TestInterlis.setUp(): the Python config does not inherit the
+# container's libpq service automatically when constructing ili2pg arguments.
+from teksi_wastewater.utils.database_utils import DatabaseUtils
+
+db = DatabaseUtils.databaseConfig
+db.PGHOST = "db"
+db.PGDATABASE = "tww"
+db.PGUSER = "postgres"
+db.PGPASS = "postgres"
+db.PGPORT = "5432"
+assert DatabaseUtils.fetchone("SELECT current_database()")[0] == "tww"
+
 data = ROOT / "plugin/tests/qgis/data"
 for filename in ("test-dataset-organisations.xtf", "test-dataset-DSS.xtf"):
     InterlisImporterExporter().interlis_import(xtf_file_input=str(data / filename))
