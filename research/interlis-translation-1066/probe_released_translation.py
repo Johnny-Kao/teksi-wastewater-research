@@ -19,14 +19,17 @@ algorithm_module = "teksi_wastewater.interlis.processing_algs.extractlabels_inte
 print("ENV", Qgis.QGIS_VERSION, sys.version.split()[0], root, locale, order, flush=True)
 print("CATALOG_FILES", [p.name for p in (root / "i18n").glob("*.qm")], flush=True)
 catalog = QTranslator()
-assert catalog.load(str(root / "i18n" / ("tww-plugin_" + locale))), "catalog could not load"
-print("CATALOG_LOAD PASS", flush=True)
+loaded = catalog.load(str(root / "i18n" / ("tww-plugin_" + locale)))
+print("CATALOG_LOAD", loaded, flush=True)
 
 if order == "early":
     importlib.import_module(algorithm_module)
 else:
     # Check the actual top-level plugin import chain before setup_i18n().
-    importlib.import_module("teksi_wastewater.teksi_wastewater_plugin")
+    try:
+        importlib.import_module("teksi_wastewater.teksi_wastewater_plugin")
+    except Exception as exc:
+        print("PLUGIN_IMPORT_ERROR", repr(exc), flush=True)
     print("ALGORITHM_IMPORTED_BEFORE_SETUP", algorithm_module in sys.modules, flush=True)
 
 setup_i18n(locale)
