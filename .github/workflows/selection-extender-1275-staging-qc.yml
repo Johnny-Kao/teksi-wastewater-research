@@ -1,0 +1,94 @@
+name: Issue 1275 exact staging QC
+on:
+  push:
+    branches: [research/selection-extender-1275]
+    paths:
+      - '.github/workflows/selection-extender-1275-staging-qc.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-qc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: e7b180808998385856faa42eba414e0dcd650e29
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact head and scoped diff
+        run: |
+          test "$(git rev-parse HEAD)" = "e7b180808998385856faa42eba414e0dcd650e29"
+          test "$(git rev-list --count 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD)" = 2
+          git diff --check 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD
+          git diff --stat 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          path = "plugin/teksi_wastewater/teksi_wastewater_plugin.py"
+          before = subprocess.check_output(["git", "show", "731ce6ae2caff045ac461725b0a9cfdf04b42535:" + path], text=True)
+          check = "        # Handle the case where a project is already open when the plugin loads\n        self._check_tww_layers()\n\n"
+          anchor = "        self.selectionExtenderController = TwwSelectionExtender(self.iface)\n"
+          assert before.count(check) == before.count(anchor) == 1
+          assert Path(path).read_text() == before.replace(check, "").replace(anchor, anchor + "\n" + check.rstrip() + "\n")
+          print("Production diff equals the approved initialization move")
+          PY
+      - name: Native formatting and lint hooks
+        run: |
+          python -m pip install pre-commit
+          pre-commit run --files $(git diff --name-only 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD)
+          git diff --exit-code
+  native-differential:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: 4.4-resolute
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: e7b180808998385856faa42eba414e0dcd650e29
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare upstream test environment
+        run: |
+          test "$(git rev-parse HEAD)" = "e7b180808998385856faa42eba414e0dcd650e29"
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+      - name: Candidate GREEN and baseline RED
+        run: |
+          path=plugin/teksi_wastewater/teksi_wastewater_plugin.py
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_selection_extender.py -v -c /usr/src/plugin/pytest.ini --junitxml=/usr/src/green.xml'
+          git show 731ce6ae2caff045ac461725b0a9cfdf04b42535:"$path" > "$path"
+          set +e
+          docker compose exec -T qgis sh -c 'xvfb-run pytest /usr/src/plugin/tests/qgis/test_selection_extender.py -v -c /usr/src/plugin/pytest.ini --junitxml=/usr/src/red.xml'
+          rc=$?
+          set -e
+          git restore -- "$path"
+          test "$rc" = 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          green = ET.parse("green.xml").findall(".//testcase")
+          red = ET.parse("red.xml").findall(".//testcase")
+          assert len(green) == len(red) == 2
+          assert all(not list(case) for case in green)
+          failed = [case for case in red if case.find("failure") is not None]
+          assert len(failed) == 1 and "[True]" in failed[0].attrib["name"]
+          assert "assert all" in (failed[0].find("failure").text or "")
+          assert not any(case.find("error") is not None or case.find("skipped") is not None for case in red)
+          print("Baseline 1/2, candidate 2/2, expected failure only")
+          PY
+          git diff --exit-code
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db qgis
