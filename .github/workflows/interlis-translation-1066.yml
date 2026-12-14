@@ -1,0 +1,46 @@
+name: INTERLIS 1066 release translation audit
+on:
+  push:
+    branches: [research/interlis-translation-1066]
+    paths:
+      - 'research/interlis-translation-1066/**'
+      - '.github/workflows/interlis-translation-1066.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  translation-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, 4.4-resolute]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download actual public plugin release packages
+        run: |
+          for tag in 2026.1.0rc2 2026.1.1 2027.0.0rc5; do
+            mkdir -p "packages/$tag"
+            curl --fail --location --retry 3 "https://github.com/teksi/wastewater/releases/download/$tag/teksi_wastewater.$tag.zip" -o "packages/$tag.zip"
+            unzip -q "packages/$tag.zip" -d "packages/$tag"
+            test -d "packages/$tag/teksi_wastewater"
+            sha256sum "packages/$tag.zip"
+          done
+      - name: Inspect catalog keys, load order, and actual French dialogs
+        run: |
+          docker run --rm -e QT_QPA_PLATFORM=offscreen \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            qgis/qgis:${{ matrix.qgis }} /bin/bash -ec '
+              apt-get update -qq
+              apt-get install -y -qq python3-networkx python3-requests python3-psycopg2 python3-sqlalchemy python3-geoalchemy2
+              for tag in 2026.1.0rc2 2026.1.1 2027.0.0rc5; do
+                for locale in fr_CH fr_FR it_CH; do
+                  for order in normal early; do
+                    python3 /work/research/interlis-translation-1066/probe_released_translation.py "/work/packages/$tag/teksi_wastewater" "$locale" "$order"
+                  done
+                done
+              done
+            '
