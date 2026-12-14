@@ -1,0 +1,137 @@
+name: T3 INTERLIS Python 3.14 exact staging
+on:
+  push:
+    branches: [research/interlis-partial-python314]
+    paths: ['.github/workflows/t3-interlis-python314.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qgis:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, 4.4-resolute, latest]
+    defaults:
+      run:
+        working-directory: staging
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis }}
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify exact submission HEAD
+        run: test "$(git rev-parse HEAD)" = 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+      - name: Build upstream test environment
+        run: |
+          cp .env.example .env
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native QGIS suite except DSS
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis -k 'not test_dss_dataset_import_export' -v -c /usr/src/plugin/pytest.ini"
+      - name: Reset database
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native DSS test
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini"
+      - name: Reset database for full labeled XTF export
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker compose exec -T qgis sh -c 'apt-get update && apt-get install -y python3-networkx python3-requests python3-psycopg2 python3-sqlalchemy python3-geoalchemy2'
+          cp ../research/interlis-partial-python314/test_interlis_labels.py .
+      - name: Full real DSS labeled XTF exact HEAD
+        run: docker compose exec -T qgis xvfb-run -a python3 /usr/src/test_interlis_labels.py export
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db qgis
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: staging
+    env:
+      DB_NAME: tww
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          path: staging
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Native CLI setup and tests
+        run: |
+          test "$(git rev-parse HEAD)" = 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          cp .env.example .env
+          pip install pytest -r plugin/teksi_wastewater/requirements.txt
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose up db qgis -d
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          PYTHONPATH="$PWD" pytest plugin/tests/no_qgis -v -c plugin/pytest.ini -m no_qgis
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db
+  qc:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          path: staging
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact HEAD and clean diff
+        run: |
+          test "$(git rev-parse HEAD)" = 4d6fc4d5dcf353f1f7b1ebb0512a6aa391159ed1
+          test "$(git rev-list --count 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD)" = 2
+          git diff --check 731ce6ae2caff045ac461725b0a9cfdf04b42535 HEAD
+          git log --oneline 731ce6ae2caff045ac461725b0a9cfdf04b42535..HEAD
+          git diff --stat 731ce6ae2caff045ac461725b0a9cfdf04b42535 HEAD
+          pip install pre-commit
+          pre-commit run --files plugin/teksi_wastewater/interlis/processing_algs/extractlabels_interlis.py plugin/tests/qgis/test_extractlabels_interlis.py
+          git diff --exit-code
+      - name: Package without Transifex credentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qtbase5-dev qttools5-dev-tools
+          pip install 'qgis-plugin-ci>=2.8.6'
+          ./plugin/scripts/download-interlis-libs.sh
+          qgis-plugin-ci -v --no-validation package 0.0.0 --allow-uncommitted-changes --asset-path plugin/teksi_wastewater/interlis/bin
+          test -s plugin/teksi_wastewater.0.0.0.zip
