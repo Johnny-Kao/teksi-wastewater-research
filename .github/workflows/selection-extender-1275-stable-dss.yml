@@ -1,0 +1,47 @@
+name: Issue 1275 exact staging Stable DSS retry
+on:
+  push:
+    branches: [research/selection-extender-1275]
+    paths:
+      - '.github/workflows/selection-extender-1275-stable-dss.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stable-dss:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: stable-noble
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: e7b180808998385856faa42eba414e0dcd650e29
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify exact staging HEAD
+        run: test "$(git rev-parse HEAD)" = "e7b180808998385856faa42eba414e0dcd650e29"
+      - name: Setup env
+        run: cp .env.example .env
+      - name: Download Interlis libs
+        run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - name: Docker build
+        run: docker compose --profile qgis up --build -d
+      - name: Wait for DB
+        run: |
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+      - name: Initialize clean database
+        run: |
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Run native Stable DSS test
+        run: |
+          docker compose exec -T qgis sh -c "xvfb-run pytest /usr/src/plugin/tests/qgis/test_interlis.py::TestInterlis::test_dss_dataset_import_export -v -c /usr/src/plugin/pytest.ini"
+      - name: Diagnostics
+        if: always()
+        run: docker compose logs --tail=100 db qgis
