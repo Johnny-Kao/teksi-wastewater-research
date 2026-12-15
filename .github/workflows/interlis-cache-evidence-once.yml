@@ -1,0 +1,71 @@
+name: One-off INTERLIS cache evidence
+on:
+  push:
+    branches:
+      - research/interlis-cache-evidence-20261216
+permissions:
+  contents: read
+jobs:
+  cache-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Collect public model metadata caching evidence
+        run: |
+          python3 - <<'PYCODE'
+          import csv, concurrent.futures, hashlib, json, pathlib, subprocess, tempfile, xml.etree.ElementTree as ET
+          URLS = ['http://models.geo.admin.ch/', 'http://models.geo.kgk-cgc.ch/', 'http://models.geo.zh.ch/', 'http://models.ilitools.ch/', 'http://models.interlis.ch/', 'https://405.sia.ch/models/', 'https://data.geo.so.ch/', 'https://evd.vd.ch/geo/', 'https://geo.so.ch/datahub/', 'https://geo.so.ch/models/', 'https://geo.so.ch/usabilityhub/', 'https://models.geo.admin.ch/', 'https://models.geo.ag.ch/', 'https://models.geo.ai.ch/', 'https://models.geo.ar.ch/', 'https://models.geo.be.ch/', 'https://models.geo.bl.ch/', 'https://models.geo.bs.ch/', 'https://models.geo.gl.ch/', 'https://models.geo.gr.ch/', 'https://models.geo.kgk-cgc.ch/', 'https://models.geo.llv.li/', 'https://models.geo.lu.ch/', 'https://models.geo.sg.ch/', 'https://models.geo.sh.ch/', 'https://models.geo.sz.ch/', 'https://models.geo.tg.ch/', 'https://models.geo.ti.ch/', 'https://models.geo.vs.ch/', 'https://models.geo.zg.ch/', 'https://models.gis-daten.ch/nw-ow/', 'https://models.interlis.ch/', 'https://models.kgk-cgc.ch/', 'https://models.lisag.ch/ur/', 'https://vsa.ch/models/']
+          NAMES = ['Units', 'Base_LV95', 'SIA405_Base_Abwasser_1_LV95', 'SIA405_ABWASSER_2020_1_LV95', 'DSS_2020_1_LV95', 'VSA_KEK_2020_1_LV95']
+          CACHE_HEADERS = ('cache-control','etag','last-modified','expires','vary','content-encoding')
+          def localname(tag): return tag.rsplit('}',1)[-1]
+          def fetch(url, conditional=None):
+              with tempfile.TemporaryDirectory() as d:
+                  h=pathlib.Path(d)/'headers'
+                  b=pathlib.Path(d)/'body'
+                  cmd=['curl','--silent','--show-error','--location','--max-redirs','3','--connect-timeout','5','--max-time','12','--max-filesize','8388608','--compressed','--dump-header',str(h),'--output',str(b),'--write-out','%{http_code}\n%{url_effective}\n%{size_download}',url]
+                  if conditional: cmd+=['--header',conditional]
+                  p=subprocess.run(cmd,capture_output=True,text=True)
+                  lines=p.stdout.splitlines()
+                  headers={}
+                  if h.exists():
+                      for block in h.read_text(errors='replace').splitlines():
+                          if block.startswith('HTTP/'): headers={}
+                          elif ':' in block:
+                              k,v=block.split(':',1)
+                              if k.lower() in CACHE_HEADERS: headers[k.lower()]=v.strip()
+                  body=b.read_bytes() if b.exists() else b''
+                  return {'http':lines[0] if lines else '', 'effective':lines[1] if len(lines)>1 else '', 'wire_bytes':int(float(lines[2])) if len(lines)>2 else 0,'exit':p.returncode,'headers':headers},body
+          def measure(base):
+              url=base+'ilimodels.xml'
+              a,body=fetch(url)
+              r={'url':base,**a,'valid_xml':False,'sha256':None,'decoded_bytes':len(body),'model_entries':None,'fixture_models':[],'conditional_type':None,'conditional_http':None,'conditional_bytes':None}
+              if a['exit']==0 and a['http']=='200':
+                  try:
+                      root=ET.fromstring(body)
+                      if localname(root.tag)=='TRANSFER':
+                          r['valid_xml']=True
+                          r['sha256']=hashlib.sha256(body).hexdigest()
+                          entries=[e for e in root.iter() if localname(e.tag).endswith('.ModelMetadata')]
+                          r['model_entries']=len(entries)
+                          found={e.text.strip() for entry in entries for e in entry if localname(e.tag)=='Name' and e.text}
+                          r['fixture_models']=sorted(found.intersection(NAMES))
+                  except ET.ParseError: pass
+                  if r['valid_xml']:
+                      etag=a['headers'].get('etag')
+                      lm=a['headers'].get('last-modified')
+                      if etag or lm:
+                          typ='If-None-Match' if etag else 'If-Modified-Since'
+                          value=etag or lm
+                          c,body2=fetch(url,typ+': '+value)
+                          r.update(conditional_type=typ,conditional_http=c['http'],conditional_bytes=c['wire_bytes'],conditional_exit=c['exit'],conditional_same_hash=hashlib.sha256(body2).hexdigest()==r['sha256'] if c['http']=='200' else None)
+              return r
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              records=list(pool.map(measure,URLS))
+          pathlib.Path('cache-evidence.json').write_text(json.dumps(records,indent=2))
+          for r in records: print('CACHE_RESULT '+json.dumps(r,ensure_ascii=False),flush=True)
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interlis-cache-evidence
+          path: cache-evidence.json
+          retention-days: 30
