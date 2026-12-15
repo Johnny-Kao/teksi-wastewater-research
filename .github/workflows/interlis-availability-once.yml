@@ -1,0 +1,53 @@
+name: One-off INTERLIS metadata availability
+on:
+  push:
+    branches:
+      - research/interlis-availability-20261216
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Measure published metadata
+        run: |
+          python3 - <<'PYCODE'
+          import concurrent.futures, csv, json, statistics, subprocess, tempfile, time, xml.etree.ElementTree as ET
+          URLS = ['http://models.geo.admin.ch/', 'http://models.geo.kgk-cgc.ch/', 'http://models.geo.zh.ch/', 'http://models.ilitools.ch/', 'http://models.interlis.ch/', 'https://405.sia.ch/models/', 'https://data.geo.so.ch/', 'https://evd.vd.ch/geo/', 'https://geo.so.ch/datahub/', 'https://geo.so.ch/models/', 'https://geo.so.ch/usabilityhub/', 'https://models.geo.admin.ch/', 'https://models.geo.ag.ch/', 'https://models.geo.ai.ch/', 'https://models.geo.ar.ch/', 'https://models.geo.be.ch/', 'https://models.geo.bl.ch/', 'https://models.geo.bs.ch/', 'https://models.geo.gl.ch/', 'https://models.geo.gr.ch/', 'https://models.geo.kgk-cgc.ch/', 'https://models.geo.llv.li/', 'https://models.geo.lu.ch/', 'https://models.geo.sg.ch/', 'https://models.geo.sh.ch/', 'https://models.geo.sz.ch/', 'https://models.geo.tg.ch/', 'https://models.geo.ti.ch/', 'https://models.geo.vs.ch/', 'https://models.geo.zg.ch/', 'https://models.gis-daten.ch/nw-ow/', 'https://models.interlis.ch/', 'https://models.kgk-cgc.ch/', 'https://models.lisag.ch/ur/', 'https://vsa.ch/models/']
+          FIELDS = ['http','dns','connect','tls','ttfb','total','bytes','speed']
+          def measure(base):
+              with tempfile.TemporaryDirectory() as d:
+                  file=d+'/metadata.xml'
+                  p=subprocess.run(['curl','--silent','--show-error','--location','--max-redirs','3','--connect-timeout','5','--max-time','10','--max-filesize','8388608','--output',file,'--write-out','%{http_code},%{time_namelookup},%{time_connect},%{time_appconnect},%{time_starttransfer},%{time_total},%{size_download},%{speed_download}',base+'ilimodels.xml'],capture_output=True,text=True)
+                  fields=p.stdout.split(',')
+                  r=dict(zip(FIELDS,fields))
+                  r.update(url=base,exit=p.returncode,error=p.stderr.strip()[:160],xml=False)
+                  if p.returncode==0 and r.get('http')=='200':
+                      try:
+                          root=ET.parse(file).getroot()
+                          r['xml']=root.tag.rsplit('}',1)[-1]=='TRANSFER'
+                      except (ET.ParseError,OSError): pass
+                  return r
+          results=[]
+          for i in range(1,6):
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  for r in pool.map(measure,URLS):
+                      r['round']=i
+                      results.append(r)
+              print('Round',i,'complete',flush=True)
+              if i<5: time.sleep(3)
+          with open('measurements.csv','w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=['url','round','exit','http','dns','connect','tls','ttfb','total','bytes','speed','xml','error'])
+              w.writeheader(); w.writerows(results)
+          for u in URLS:
+              a=[r for r in results if r['url']==u]
+              good=[r for r in a if r['xml']]
+              med=lambda k: round(statistics.median(float(r[k]) for r in good)*1000) if good else None
+              print('RESULT '+json.dumps({'url':u,'ok':len(good),'http':[r.get('http') for r in a],'exit':[r['exit'] for r in a],'xml':[r['xml'] for r in a],'dns_ms':med('dns'),'connect_ms':med('connect'),'ttfb_ms':med('ttfb'),'median_ms':med('total'),'max_ms':round(max(float(r['total']) for r in good)*1000) if good else None,'bytes':int(statistics.median(float(r['bytes']) for r in good)) if good else None,'errors':list(set(r['error'] for r in a if r['error']))},ensure_ascii=False),flush=True)
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interlis-metadata-measurements
+          path: measurements.csv
+          retention-days: 7
