@@ -33,8 +33,22 @@ def run():
             logger.addHandler(external)
             utils.updateAvailablePlugins()
             assert NAME in utils.available_plugins, utils.available_plugins
+            if os.environ.get("TEKSI_STARTUP_ONLY") == "1":
+                assert utils.loadPlugin(NAME), "baseline load"
+                from teksi_wastewater import teksi_wastewater_plugin as module
+                print(f"STARTUP SOURCE {module.__file__}", flush=True)
+                expected = Path(os.environ["TEKSI_EXPECTED_PLUGIN"]).resolve()
+                assert Path(module.__file__).resolve().is_relative_to(expected)
+                assert utils.startPlugin(NAME), "baseline start"
+                assert NAME in utils.plugins
+                print("STARTUP PASS", flush=True)
+                os._exit(0)
             for i in range(10):
                 assert utils.loadPlugin(NAME), f"load {i}"
+                if os.environ.get("TEKSI_TEST_TRANSLATION_SHIM") == "1":
+                    from teksi_wastewater.interlis.processing_algs.extractlabels_interlis import ExtractlabelsInterlisAlgorithm
+                    ExtractlabelsInterlisAlgorithm.tr = staticmethod(ExtractlabelsInterlisAlgorithm.__dict__["tr"])
+                    print("TEST-ONLY translation shim active", flush=True)
                 assert utils.startPlugin(NAME), f"start {i}"
                 assert NAME in utils.plugins
                 plugin = utils.plugins[NAME]

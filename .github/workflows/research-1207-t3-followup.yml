@@ -1,0 +1,113 @@
+name: Research 1207 T3 targeted follow-up
+on:
+  push:
+    branches: [research/1207-logger-lifecycle]
+    paths:
+      - 'research/1207/**'
+      - '.github/workflows/research-1207-t3-followup.yml'
+      - 'plugin/teksi_wastewater/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  interlis-log-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    runs-on: ubuntu-26.04
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Initialize database
+        run: |
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Actual INTERLIS log parity
+        run: docker compose exec -T qgis sh -c 'xvfb-run -a /usr/bin/python3 /usr/src/research/1207/interlis_logging.py'
+      - if: always()
+        run: docker compose logs db
+  latest-desktop-comparison:
+    runs-on: ubuntu-26.04
+    env:
+      QGIS_TEST_VERSION: latest
+      COMPOSE_PROFILES: qgis
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - run: cp .env.example .env
+      - run: sudo ./plugin/scripts/download-interlis-libs.sh
+      - run: docker compose --profile qgis up --build -d
+      - name: Extract exact unmodified upstream baseline
+        run: |
+          mkdir -p .baseline-1207
+          git archive 14785ea7954714178acd667f8fdb8b9146afa4f9 plugin/teksi_wastewater | tar -x -C .baseline-1207
+          cp -a plugin/teksi_wastewater/interlis/bin .baseline-1207/plugin/teksi_wastewater/interlis/
+          git diff --exit-code 14785ea7954714178acd667f8fdb8b9146afa4f9 HEAD -- plugin/teksi_wastewater/interlis/processing_algs/extractlabels_interlis.py
+          docker compose exec -T qgis /usr/bin/python3 -c 'from qgis.core import Qgis; print(Qgis.QGIS_VERSION)'
+      - name: Compare baseline and candidate real Desktop startup
+        shell: bash
+        run: |
+          mkdir -p desktop-evidence
+          probe() {
+            local label="$1" source="$2" rc=0
+            docker compose exec -T \
+              -e QGIS_PLUGINPATH="$source" \
+              -e TEKSI_EXPECTED_PLUGIN="$source/teksi_wastewater" \
+              -e TEKSI_STARTUP_ONLY=1 qgis \
+              sh -c "timeout 90s xvfb-run -a qgis --nologo --noversioncheck --noplugins --profiles-path /tmp/tww-1207-$label --code /usr/src/research/1207/desktop_lifecycle.py" \
+              > "desktop-evidence/$label.log" 2>&1 || rc=$?
+            echo "$rc" > "desktop-evidence/$label.rc"
+            cat "desktop-evidence/$label.log"
+            echo "$label exit=$rc"
+            grep -F "STARTUP SOURCE $source/teksi_wastewater/" "desktop-evidence/$label.log"
+          }
+          probe baseline /usr/src/.baseline-1207/plugin
+          probe candidate /usr/src/plugin
+          if [ "$(cat desktop-evidence/baseline.rc)" = 0 ] && grep -Fq 'STARTUP PASS' desktop-evidence/baseline.log; then
+            test "$(cat desktop-evidence/candidate.rc)" = 0
+            grep -Fq 'STARTUP PASS' desktop-evidence/candidate.log
+            echo NORMAL > desktop-evidence/mode
+            echo "BASELINE AND CANDIDATE STARTUP PASS"
+          else
+            for label in baseline candidate; do
+              test "$(cat desktop-evidence/$label.rc)" != 0
+              grep -Fq 'extractlabels_interlis.py' "desktop-evidence/$label.log"
+              grep -Fq "argument 2 has unexpected type 'ExtractlabelsInterlisAlgorithm'" "desktop-evidence/$label.log"
+            done
+            echo SHIM > desktop-evidence/mode
+            echo "IDENTICAL UPSTREAM STARTUP BLOCKER CONFIRMED; unmodified Latest desktop remains blocked"
+          fi
+      - name: Candidate ten-cycle desktop validation
+        shell: bash
+        run: |
+          shim=0
+          if [ "$(cat desktop-evidence/mode)" = SHIM ]; then
+            shim=1
+            echo "Research-only translation shim enabled; this is not unmodified Latest desktop coverage"
+          fi
+          rc=0
+          docker compose exec -T -e QGIS_PLUGINPATH=/usr/src/plugin -e TEKSI_TEST_TRANSLATION_SHIM="$shim" qgis \
+            sh -c 'timeout 180s xvfb-run -a qgis --nologo --noversioncheck --noplugins --profiles-path /tmp/tww-1207-cycles --code /usr/src/research/1207/desktop_lifecycle.py' \
+            > desktop-evidence/cycles.log 2>&1 || rc=$?
+          cat desktop-evidence/cycles.log
+          test "$rc" = 0
+          grep -F 'DESKTOP LIFECYCLE PASS' desktop-evidence/cycles.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: latest-desktop-comparison
+          path: desktop-evidence/

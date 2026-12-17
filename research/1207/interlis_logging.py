@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "plugin/tests/qgis"))
 sys.path.insert(0, str(ROOT / "plugin"))
 from test_interlis import TestInterlis
+
+sys.path.insert(0, str(Path(QgsApplication.pkgDataPath()) / "python" / "plugins"))
 from teksi_wastewater.interlis.utils import various
 from teksi_wastewater.teksi_wastewater_plugin import TeksiWastewaterPlugin
 from teksi_wastewater.utils.twwlogging import remove_owned_handler
