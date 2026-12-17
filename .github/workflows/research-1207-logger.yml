@@ -1,0 +1,33 @@
+name: Research 1207 logger lifecycle
+on:
+  push:
+    branches: [research/1207-logger-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python research/1207/test_logger_lifecycle.py
+  qgis-bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: [stable-noble, latest]
+    runs-on: ubuntu-24.04
+    container: qgis/qgis:${{ matrix.qgis }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      TEKSI_REAL_QGIS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: /usr/bin/python3 research/1207/test_logger_lifecycle.py
