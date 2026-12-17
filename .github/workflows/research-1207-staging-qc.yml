@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  STAGING_SHA: ea242459e3b92c6b2858ac80e579f0acae7b5a09
+  STAGING_SHA: 925c6f355a85a52a28b998e3a3fde0735ecfbfca
   BASE_SHA: 14785ea7954714178acd667f8fdb8b9146afa4f9
 jobs:
   precommit:
