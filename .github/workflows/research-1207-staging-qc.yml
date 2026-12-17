@@ -1,0 +1,132 @@
+name: Research 1207 Staging exact-head QC
+on:
+  push:
+    branches: [research/1207-logger-lifecycle]
+    paths: ['.github/workflows/research-1207-staging-qc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STAGING_SHA: ea242459e3b92c6b2858ac80e579f0acae7b5a09
+  BASE_SHA: 14785ea7954714178acd667f8fdb8b9146afa4f9
+jobs:
+  precommit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ${{ env.STAGING_SHA }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pre-commit
+      - name: Exact-head pre-commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          pre-commit run --files $(git diff --name-only "$BASE_SHA" HEAD) --show-diff-on-failure
+      - name: Save formatting diff
+        if: always()
+        run: git diff > precommit.patch
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: precommit-diff
+          path: precommit.patch
+  qgis-qc:
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis_version: [stable-noble, latest]
+    runs-on: ubuntu-26.04
+    env:
+      QGIS_TEST_VERSION: ${{ matrix.qgis_version }}
+      COMPOSE_PROFILES: qgis
+      PGSERVICE: pg_tww
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: evidence
+      - uses: actions/checkout@v7
+        with:
+          repository: Johnny-Kao/wastewater
+          ref: ${{ env.STAGING_SHA }}
+          fetch-depth: 0
+          submodules: recursive
+          path: staging
+      - name: Prepare clean exact-head checkout
+        working-directory: staging
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_SHA"
+          git diff --exit-code
+          git diff --check "$BASE_SHA" HEAD
+          git log -2 --format='%h %an %s'
+          cp .env.example .env
+          mkdir -p research/1207
+          cp ../evidence/research/1207/*.py research/1207/
+          sudo ./plugin/scripts/download-interlis-libs.sh
+          docker compose --profile qgis up --build -d
+      - name: Database initialization
+        working-directory: staging
+        run: |
+          timeout 120s bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker compose exec -T db dropdb -U postgres --if-exists tww
+          docker compose exec -T db createdb -U postgres tww
+          docker compose run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+      - name: Native regression positive control
+        working-directory: staging
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a pytest /usr/src/plugin/tests/qgis/test_logger_lifecycle.py -v -c /usr/src/plugin/pytest.ini'
+      - name: Native regression negative control against unmodified upstream
+        working-directory: staging
+        run: |
+          mkdir -p baseline-1207
+          git archive "$BASE_SHA" plugin | tar -x -C baseline-1207
+          cp -a plugin/teksi_wastewater/interlis/bin baseline-1207/plugin/teksi_wastewater/interlis/
+          cp plugin/tests/qgis/test_logger_lifecycle.py baseline-1207/plugin/tests/qgis/
+          rc=0
+          docker compose exec -T qgis sh -c 'cd /usr/src/baseline-1207 && PYTHONPATH=/usr/src/baseline-1207/plugin:/usr/share/qgis/python xvfb-run -a pytest plugin/tests/qgis/test_logger_lifecycle.py -v -c plugin/pytest.ini' > baseline-result.log 2>&1 || rc=$?
+          cat baseline-result.log
+          test "$rc" = 1
+          grep -F 'test_logger_reload FAILED' baseline-result.log
+          grep -F 'test_logger_settings FAILED' baseline-result.log
+          grep -F 'test_logger_constructor_failure FAILED' baseline-result.log
+          grep -F 'test_logger_gui_init_failure FAILED' baseline-result.log
+          grep -F 'test_logger_unload_failure FAILED' baseline-result.log
+          ! grep -F 'ERROR at setup' baseline-result.log
+      - name: Exact staging production code isolated stress
+        working-directory: staging
+        run: |
+          docker compose exec -T -e TEKSI_REAL_QGIS=1 -e QT_QPA_PLATFORM=offscreen qgis /usr/bin/python3 /usr/src/research/1207/test_logger_lifecycle.py
+      - name: Actual DSS log parity
+        working-directory: staging
+        run: |
+          docker compose exec -T qgis sh -c 'xvfb-run -a /usr/bin/python3 /usr/src/research/1207/interlis_logging.py'
+      - name: Desktop lifecycle
+        if: ${{ !cancelled() }}
+        working-directory: staging
+        shell: bash
+        run: |
+          shim=0
+          if [ "$QGIS_TEST_VERSION" = latest ]; then
+            shim=1
+            echo "Research-only shim for upstream baseline-confirmed translation blocker"
+          fi
+          rc=0
+          docker compose exec -T -e QGIS_PLUGINPATH=/usr/src/plugin -e TEKSI_TEST_TRANSLATION_SHIM="$shim" qgis sh -c 'timeout 180s xvfb-run -a qgis --nologo --noversioncheck --noplugins --profiles-path /tmp/tww-staging-1207 --code /usr/src/research/1207/desktop_lifecycle.py' > desktop.log 2>&1 || rc=$?
+          cat desktop.log
+          test "$rc" = 0
+          grep -F 'DESKTOP LIFECYCLE PASS' desktop.log
+      - name: Verify tracked source unchanged
+        if: always()
+        working-directory: staging
+        run: git diff --exit-code -- plugin/teksi_wastewater plugin/tests/qgis/test_logger_lifecycle.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-qc-${{ matrix.qgis_version }}
+          path: |
+            staging/baseline-result.log
+            staging/desktop.log
