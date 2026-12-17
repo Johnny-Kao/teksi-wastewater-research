@@ -61,7 +61,7 @@ def plugin_class():
     ns.update(__package__=NAME, QSettings=Settings, QgsApplication=MagicMock(),
               os=os, __file__=str(SRC / "teksi_wastewater_plugin.py"),
               LOGFORMAT="%(asctime)s:%(levelname)s:%(module)s:%(message)s")
-    return extract_class("teksi_wastewater_plugin.py", "TeksiWastewaterPlugin", {"initLogger", "unload"}, ns)
+    return extract_class("teksi_wastewater_plugin.py", "TeksiWastewaterPlugin", {"initLogger", "unload", "_unloadGui", "_cleanupLogger", "initGui", "_initGui"}, ns)
 
 def make_plugin():
     obj = plugin_class()()
@@ -217,6 +217,26 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(self.a.exists())
         plugin.unload()
         self.assertFalse(self.logger.handlers)
+
+    def test_unload_exception_releases_owned_handlers(self):
+        plugin = make_plugin()
+        owned = next(h for h in self.logger.handlers if isinstance(h, logging.FileHandler))
+        external = logging.StreamHandler(io.StringIO())
+        self.logger.addHandler(external)
+        plugin.toolbar.removeAction.side_effect = RuntimeError("unload fault")
+        with self.assertRaisesRegex(RuntimeError, "unload fault"):
+            plugin.unload()
+        self.assertEqual(self.logger.handlers, [external])
+        self.assertIsNone(owned.stream)
+
+    def test_gui_init_exception_releases_owned_handlers(self):
+        plugin = make_plugin()
+        owned = next(h for h in self.logger.handlers if isinstance(h, logging.FileHandler))
+        plugin._initGui = MagicMock(side_effect=RuntimeError("startup fault"))
+        with self.assertRaisesRegex(RuntimeError, "startup fault"):
+            plugin.initGui()
+        self.assertFalse(self.logger.handlers)
+        self.assertIsNone(owned.stream)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
