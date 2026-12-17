@@ -112,8 +112,12 @@ class TeksiWastewaterPlugin:
 
         self.interlisImporterExporter = None
 
-        self.initLogger()
-        setup_i18n()
+        try:
+            self.initLogger()
+            setup_i18n()
+        except Exception:
+            self._cleanupLogger()
+            raise
 
     def tr(self, source_text):
         """
@@ -158,6 +162,13 @@ class TeksiWastewaterPlugin:
         self.logger.info("TEKSI Wastewater plugin version " + verno + " started")
 
     def initGui(self):
+        try:
+            self._initGui()
+        except Exception:
+            self._cleanupLogger()
+            raise
+
+    def _initGui(self):
         """
         Called to setup the plugin GUI
         """
@@ -532,6 +543,12 @@ class TeksiWastewaterPlugin:
             )
 
     def unload(self):
+        try:
+            self._unloadGui()
+        finally:
+            self._cleanupLogger()
+
+    def _unloadGui(self):
         """
         Called when unloading
         """
@@ -566,8 +583,10 @@ class TeksiWastewaterPlugin:
             self.selectionExtenderWidget.deleteLater()
             self.selectionExtenderWidget = None
 
-        remove_owned_handler(self.logger, "twwFileHandler")
-        remove_owned_handler(self.logger, "twwQgsLogHandler")
+    def _cleanupLogger(self):
+        if hasattr(self, "logger"):
+            remove_owned_handler(self.logger, "twwFileHandler")
+            remove_owned_handler(self.logger, "twwQgsLogHandler")
 
     def _on_project_cleared(self):
         self._on_tww_project_unavailable()

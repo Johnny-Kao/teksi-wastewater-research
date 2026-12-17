@@ -36,6 +36,7 @@ from ..utils.ui import get_ui_class
 
 DIALOG_UI = get_ui_class("twwsettingsdialog.ui")
 
+
 class TwwSettingsDialog(QDialog, DIALOG_UI):
     settings = QSettings()
 
